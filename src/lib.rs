@@ -2653,7 +2653,11 @@ impl WebView {
   /// OpenHarmony: the OHOS backend forwards the request to the ArkTS render
   /// layer, which applies position AND size for a full request and skips
   /// `i32::MIN` sentinel components on partial requests (tauri-runtime-wry's
-  /// SetSize/SetPosition updates, issue Eulogizethesun/tauri#241); NaN / ±inf
+  /// SetSize/SetPosition updates, issue Eulogizethesun/tauri#241). A dead
+  /// bridge pump is the exception: the call returns Err and writes nothing
+  /// into the cache — neither the cache nor the render layer sees the
+  /// request (the dead-pump arm of the cache contract documented on
+  /// [`WebView::bounds`]). NaN / ±inf
   /// components are screened on the cache read-back the same way as the
   /// sentinel (counted as "not set", see [`WebView::bounds`]). For a
   /// child webview the first `set_bounds` is an explicit-to-explicit geometry
