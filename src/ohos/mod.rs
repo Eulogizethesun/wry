@@ -502,13 +502,16 @@ enum PendingOp {
   /// The multiplicative ArkWeb factor wry derived from the absolute zoom
   /// target (factor = target / model at call time — see
   /// [`InnerWebView::zoom`]). Carries no model state of its own: the model
-  /// was advanced at the `zoom` entry BEFORE dispatch, so pre-handshake
-  /// queued factors replay self-consistently (each was computed against the
-  /// model as of its own call, and the factors telescope to the last target
-  /// whichever order they land in). A synchronous dispatch refusal rolls
-  /// the model back at the entry; an ASYNC `set_zoom` failure (this arm's
-  /// Err) leaves the model optimistic — disclosed stale-baseline class,
-  /// same as the native pinch/hotkey drift.
+  /// is advanced at the `zoom` entry only after the dispatch succeeds
+  /// (write-after-success under the one `zoom_model` lock — review
+  /// W29R-8), so pre-handshake queued factors replay self-consistently
+  /// (each was computed against the model as of its own call, and the
+  /// factors telescope to the last target whichever order they land in).
+  /// A dispatch Err never writes the model (the op never entered the
+  /// queue, so the baseline stays put — there is nothing to roll back);
+  /// an ASYNC `set_zoom` failure (this arm's Err) leaves the model
+  /// optimistic — disclosed stale-baseline class, same as the native
+  /// pinch/hotkey drift.
   Zoom {
     factor: f64,
   },
