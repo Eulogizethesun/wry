@@ -598,6 +598,11 @@ struct WebViewAttributes<'a> {
   /// - **Windows**:
   ///   - On Windows 7, transparency is not supported and the alpha value will be ignored.
   ///   - On Windows higher than 7: translucent colors are not supported so any alpha value other than `0` will be replaced by `255`
+  /// - **OpenHarmony**: the mutual exclusion above is reversed at the request
+  ///   layer — both values are always sent, and an explicitly set background
+  ///   color wins over `transparent = true` (the transparent fallback is
+  ///   dropped; deliberate, so a runtime `set_background_color` is not
+  ///   swallowed). The final render outcome is the engine's.
   pub background_color: Option<RGBA>,
 
   /// Whether load the provided URL to [`WebView`].
@@ -614,7 +619,22 @@ struct WebViewAttributes<'a> {
   ///
   /// ## Platform-specific
   ///
-  /// **macOS / Linux / Android / iOS**: Unsupported
+  /// - **macOS / Linux / Android / iOS**: Unsupported
+  /// - **OHOS**: only controls whether the accelerator matcher consumes
+  ///   Ctrl+/-/0 before the page sees them. Ctrl+=/- page zoom is
+  ///   ArkWeb-ENGINE-native (Chromium ships those accelerators inside the
+  ///   web engine, which ArkWeb includes), so unblocked keys zoom the
+  ///   engine directly; Ctrl+0 has no native engine binding and reaches
+  ///   the page as a plain key event. `true` therefore never *creates*
+  ///   keyboard zoom — the engine already has it — it only stops the
+  ///   matcher from blocking. Pinch zoom is not gated by this flag on
+  ///   OHOS at all.
+  ///
+  ///   The flag is sent for every created webview (never omitted), and the
+  ///   accelerator matcher keys on the whole window: a webview created later
+  ///   on the same window overwrites the window-level policy with its own
+  ///   flag (last-writer-wins), also changing whether the earlier webviews
+  ///   of that window still get Ctrl+/-/0.
   pub zoom_hotkeys_enabled: bool,
 
   /// Whether load the provided html string to [`WebView`].
@@ -667,6 +687,7 @@ struct WebViewAttributes<'a> {
   ///
   /// - macOS, iOS and Linux: `<scheme_name>://<path>` (so it will be `wry://path/to/page/`).
   /// - Windows and Android: `http://<scheme_name>.<path>` by default (so it will be `http://wry.path/to/page`). To use `https` instead of `http`, use [`WebViewBuilderExtWindows::with_https_scheme`] and [`WebViewBuilderExtAndroid::with_https_scheme`].
+  /// - OpenHarmony: `<scheme_name>://<host>/<path>` by default (so it will be `wry://localhost/path/to/page` — the host is always present). With [`WebViewBuilderExtOhos::with_https_scheme`] the same page instead reports `https://<scheme_name>.<host>/<path>`; CORS allowlists need to cover both forms.
   ///
   /// # Reading assets on mobile
   ///
@@ -687,6 +708,13 @@ struct WebViewAttributes<'a> {
   ///
   /// Note, that if you do block this behavior, it won't be possible to drop files on `<input type="file">` forms.
   /// Also note, that it's not possible to manually set the value of a `<input type="file">` via JavaScript for security reasons.
+  ///
+  /// ## Platform-specific:
+  ///
+  /// - **OpenHarmony:** the `bool` return value of all four events is ignored,
+  ///   and `Enter`/`Over` never carry paths — only [`DragDropEvent::Drop`] does.
+  ///   See [`WebViewBuilder::with_drag_drop_handler`] for the full OHOS
+  ///   semantics.
   pub drag_drop_handler: Option<Box<dyn Fn(DragDropEvent) -> bool>>,
 
   /// A navigation handler to decide if incoming url is allowed to navigate.
@@ -750,6 +778,10 @@ struct WebViewAttributes<'a> {
   ///   but requires `devtools` feature flag to actually enable it in **release** builds.
   /// - Android: Open `chrome://inspect/#devices` in Chrome to get the devtools window. Wry's `WebView` devtools API isn't supported on Android.
   /// - iOS: Open Safari > Develop > [Your Device Name] > [Your WebView] to get the devtools window.
+  /// - **OpenHarmony**: debug-only semantics (same shape as macOS): the flag
+  ///   reaches the engine only in debug builds or with the `devtools` feature;
+  ///   otherwise nothing is sent at all (not even `false`), so enabling
+  ///   devtools in a release build is silently inert.
   pub devtools: bool,
 
   /// Whether clicking an inactive window also clicks through to the webview. Default is `false`.
@@ -766,7 +798,7 @@ struct WebViewAttributes<'a> {
   /// - Windows: Setting to `false` does nothing on WebView2 Runtime version before 92.0.902.0,
   ///   see <https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/archive?tabs=dotnetcsharp#10902-prerelease>
   ///
-  /// - **Android / iOS:** Unsupported.
+  /// - **Android / iOS / OpenHarmony:** Unsupported.
   pub back_forward_navigation_gestures: bool,
 
   /// Set a handler closure to process the change of the webview's document title.
@@ -781,6 +813,10 @@ struct WebViewAttributes<'a> {
   ///   see <https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/archive?tabs=dotnetcsharp#10121039>
   /// - **Android:** Unsupported yet.
   /// - **macOS / iOS**: Uses the nonPersistent DataStore.
+  /// - **OpenHarmony**: Supported — forwarded as `style.incognito` in the
+  ///   creation payload (`WebOptions.incognitoMode`), which also selects the
+  ///   private cookie store for the cookie APIs. Creation-time only: it
+  ///   cannot be toggled after the webview is built.
   pub incognito: bool,
 
   /// Whether all media can be played without user interaction.
@@ -792,14 +828,14 @@ struct WebViewAttributes<'a> {
   /// Set a proxy configuration for the webview. Supports HTTP CONNECT and SOCKSv5 proxies
   ///
   /// - **macOS**: Requires macOS 14.0+ and the `mac-proxy` feature flag to be enabled.
-  /// - **Android / iOS:** Not supported.
+  /// - **Android / iOS / OpenHarmony:** Not supported.
   pub proxy_config: Option<ProxyConfig>,
 
   /// Whether the webview should be focused when created.
   ///
   /// ## Platform-specific:
   ///
-  /// - **macOS / Android / iOS:** Unsupported.
+  /// - **macOS / Android / iOS / OpenHarmony:** Unsupported.
   pub focused: bool,
 
   /// The webview bounds. Defaults to `x: 0, y: 0, width: 200, height: 200`.
@@ -917,6 +953,13 @@ impl<'a> WebViewBuilder<'a> {
   }
 
   /// Create a new [`WebViewBuilder`] with a web context that can be shared with multiple [`WebView`]s.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony**: the [`WebContext`] is never consumed — the OHOS
+  ///   backend reads nothing from the context stored in the attributes, so
+  ///   the data-directory / shared-storage / automation-registration contract
+  ///   is silently inert there.
   pub fn new_with_web_context(web_context: &'a mut WebContext) -> Self {
     let attrs = WebViewAttributes {
       context: Some(web_context),
@@ -932,6 +975,17 @@ impl<'a> WebViewBuilder<'a> {
   }
 
   /// Set an id that will be passed when this webview makes requests in certain callbacks.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony:** the id is the primary key of every per-webview
+  ///   registry (the callbacks bundle, the JS-proxy declaration and the
+  ///   ArkTS-side entry map) and is not checked for uniqueness. A second
+  ///   webview created with an id already in use silently takes over: the
+  ///   new webview's registrations overwrite the old bundle, so the old
+  ///   webview's IPC messages and events are routed into the new webview's
+  ///   handlers, and disposing either one by id tears down the other's
+  ///   ArkTS entry. Always use a distinct id per webview.
   pub fn with_id(mut self, id: WebViewId<'a>) -> Self {
     self.attrs.id = Some(id);
     self
@@ -968,6 +1022,11 @@ impl<'a> WebViewBuilder<'a> {
   /// - **Windows**:
   ///   - on Windows 7, transparency is not supported and the alpha value will be ignored.
   ///   - on Windows higher than 7: translucent colors are not supported so any alpha value other than `0` will be replaced by `255`
+  /// - **OpenHarmony**: the mutual exclusion above is reversed at the request
+  ///   layer — both values are always sent, and an explicitly set background
+  ///   color wins over `transparent = true` (the transparent fallback is
+  ///   dropped; deliberate, so a runtime `set_background_color` is not
+  ///   swallowed). The final render outcome is the engine's.
   pub fn with_background_color(mut self, background_color: RGBA) -> Self {
     self.attrs.background_color = Some(background_color);
     self
@@ -1082,6 +1141,7 @@ impl<'a> WebViewBuilder<'a> {
   ///
   /// - macOS, iOS and Linux: `<scheme_name>://<path>` (so it will be `wry://path/to/page).
   /// - Windows and Android: `http://<scheme_name>.<path>` by default (so it will be `http://wry.path/to/page`). To use `https` instead of `http`, use [`WebViewBuilderExtWindows::with_https_scheme`] and [`WebViewBuilderExtAndroid::with_https_scheme`].
+  /// - OpenHarmony: `<scheme_name>://<host>/<path>` by default (so it will be `wry://localhost/path/to/page` — the host is always present). With [`WebViewBuilderExtOhos::with_https_scheme`] the same page instead reports `https://<scheme_name>.<host>/<path>`; CORS allowlists need to cover both forms.
   ///
   /// # Reading assets on mobile
   ///
@@ -1143,6 +1203,7 @@ impl<'a> WebViewBuilder<'a> {
   ///
   /// - macOS, iOS and Linux: `<scheme_name>://<path>` (so it will be `wry://path/to/page).
   /// - Windows and Android: `http://<scheme_name>.<path>` by default (so it will be `http://wry.path/to/page`). To use `https` instead of `http`, use [`WebViewBuilderExtWindows::with_https_scheme`] and [`WebViewBuilderExtAndroid::with_https_scheme`].
+  /// - OpenHarmony: `<scheme_name>://<host>/<path>` by default (so it will be `wry://localhost/path/to/page` — the host is always present). With [`WebViewBuilderExtOhos::with_https_scheme`] the same page instead reports `https://<scheme_name>.<host>/<path>`; CORS allowlists need to cover both forms.
   ///
   /// ## Platform-specific
   ///
@@ -1321,6 +1382,10 @@ impl<'a> WebViewBuilder<'a> {
   ///   but requires `devtools` feature flag to actually enable it in **release** builds.
   /// - Android: Open `chrome://inspect/#devices` in Chrome to get the devtools window. Wry's `WebView` devtools API isn't supported on Android.
   /// - iOS: Open Safari > Develop > [Your Device Name] > [Your WebView] to get the devtools window.
+  /// - **OpenHarmony**: debug-only semantics (same shape as macOS): the flag
+  ///   reaches the engine only in debug builds or with the `devtools` feature;
+  ///   otherwise nothing is sent at all (not even `false`), so enabling
+  ///   devtools in a release build is silently inert.
   pub fn with_devtools(mut self, devtools: bool) -> Self {
     self.attrs.devtools = devtools;
     self
@@ -1332,6 +1397,15 @@ impl<'a> WebViewBuilder<'a> {
   ///
   /// - Windows: Setting to `false` can't disable pinch zoom on WebView2 Runtime version before 91.0.865.0,
   ///   see <https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/archive?tabs=dotnetcsharp#10865-prerelease>
+  ///
+  /// - **OHOS**: gestures are never gated (no WebView2-style best-effort
+  ///   limitation); the flag only controls whether the accelerator matcher
+  ///   consumes Ctrl+/-/0. Ctrl+=/- page zoom is ArkWeb-ENGINE-native
+  ///   (Chromium ships those accelerators inside the web engine, which
+  ///   ArkWeb includes), so unblocked keys zoom the engine directly; Ctrl+0
+  ///   has no native engine binding and reaches the page as a plain key
+  ///   event. `true` therefore never *creates* keyboard zoom — the engine
+  ///   already has it — it only stops the matcher from blocking.
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   pub fn with_hotkeys_zoom(mut self, zoom: bool) -> Self {
@@ -1407,8 +1481,12 @@ impl<'a> WebViewBuilder<'a> {
   ///
   /// - **Windows**: The closure is executed on a separate thread to prevent a deadlock.
   /// - **OpenHarmony**: [`NewWindowFeatures::size`] and [`NewWindowFeatures::position`] are
-  ///   always `None` (ArkWeb does not expose the requested popup geometry), and
-  ///   [`NewWindowOpener`] is an empty struct with no webview reference. Returning
+  ///   always `None`, and [`NewWindowOpener`] is an empty struct with no webview reference:
+  ///   the bridge's new-window event (ArkWeb `onWindowNew`, API 12) carries only
+  ///   targetUrl/isAlert/isUserTrigger and no feature payload, so wry always receives
+  ///   default (empty) features. ArkWeb's `onWindowNewExt` (API 23) does expose
+  ///   `windowFeatures` (size/position), but forwarding it requires a bridge wire
+  ///   addition that has not been made. Returning
   ///   [`NewWindowResponse::Create`] is treated like [`NewWindowResponse::Deny`] for the
   ///   ArkWeb popup itself: tauri builds its own OS window for the new webview and cancels
   ///   ArkWeb's popup, so `true` must never be returned for the `Create` case.
@@ -1448,7 +1526,11 @@ impl<'a> WebViewBuilder<'a> {
   ///
   /// - Windows: Requires WebView2 Runtime version 101.0.1210.39 or higher, does nothing on older versions,
   ///   see <https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/archive?tabs=dotnetcsharp#10121039>
-  /// - **Android / OpenHarmony:** Unsupported (silently ignored).
+  /// - **Android:** Unsupported yet.
+  /// - **OpenHarmony**: Supported — forwarded as `style.incognito` in the
+  ///   creation payload (`WebOptions.incognitoMode`), which also selects the
+  ///   private cookie store for the cookie APIs. Creation-time only, like
+  ///   macOS/iOS: it cannot be toggled after the webview is built.
   pub fn with_incognito(mut self, incognito: bool) -> Self {
     self.attrs.incognito = incognito;
     self
@@ -1549,10 +1631,22 @@ impl<'a> WebViewBuilder<'a> {
   /// - **Windows**: The webview will auto-resize when the passed handle is resized.
   /// - **Linux (X11)**: Unlike macOS and Windows, the webview will not auto-resize and you'll need to call [`WebView::set_bounds`] manually.
   ///
+  /// # Errors
+  ///
+  /// - Returns `Err(UnsupportedWindowHandle)` on Windows/macOS/Linux if the
+  ///   provided handle was not supported or invalid.
+  ///
   /// # Panics:
   ///
-  /// - Panics if the provided handle was not supported or invalid.
   /// - Panics on Linux, if [`gtk::init`] was not called in this thread.
+  ///
+  /// # Platform-specific:
+  ///
+  /// - **OpenHarmony**: the provided handle is neither read nor validated —
+  ///   an unsupported or invalid handle never causes an error here, let
+  ///   alone a panic. The window the webview lands on is decided by
+  ///   [`WebViewBuilderExtOhos::with_window_id`] and the bridge runtime, not
+  ///   by the passed handle.
   pub fn build<W: HasWindowHandle>(self, window: &'a W) -> Result<WebView> {
     self.error?;
 
@@ -1577,10 +1671,21 @@ impl<'a> WebViewBuilder<'a> {
   ///   we recommend using [`WebViewBuilderExtUnix::new_gtk`] with [`gtk::Fixed`].
   /// - **Android/iOS:** Unsupported.
   ///
+  /// # Errors
+  ///
+  /// - Returns `Err(UnsupportedWindowHandle)` on Windows/macOS/Linux if the
+  ///   provided handle was not supported or invalid.
+  ///
   /// # Panics:
   ///
-  /// - Panics if the provided handle was not support or invalid.
   /// - Panics on Linux, if [`gtk::init`] was not called in this thread.
+  ///
+  /// # Platform-specific
+  ///
+  /// - **OpenHarmony**: same as [`WebViewBuilder::build`] — the provided
+  ///   handle is neither read nor validated; the window the webview lands on
+  ///   is decided by [`WebViewBuilderExtOhos::with_window_id`] and the bridge
+  ///   runtime.
   pub fn build_as_child<W: HasWindowHandle>(self, window: &'a W) -> Result<WebView> {
     self.error?;
 
@@ -2014,11 +2119,31 @@ pub struct PlatformSpecificWebViewAttributes {
   pub drag_drop_overlay: bool,
   /// Bridge runtime for constructing `WebviewClient` (passed from tao's Window).
   pub bridge_runtime: Option<openharmony_ability::BridgeRuntime>,
+  /// Invoked when the page enters/exits element fullscreen (ArkWeb
+  /// `onFullScreenEnter`/`onFullScreenExit`, i.e. `requestFullscreen()`).
+  /// The `bool` is `true` on enter, `false` on exit. The runtime uses it to
+  /// drive window fullscreen automatically (Windows
+  /// `ContainsFullScreenElementChanged` parity).
+  pub fullscreen_changed_handler: Option<Box<dyn Fn(bool)>>,
 }
 
 #[cfg(target_env = "ohos")]
 pub trait WebViewBuilderExtOhos {
   /// Sets the OS-level window ID for the webview.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony:** wry has no close-request handler field of its own,
+  ///   but a page's `window.close()` IS observed for webviews bound to an
+  ///   OS window with a close chain — ArkWeb's `onWindowExit` and the
+  ///   `http://close-window.invalid` navigation convention both route into
+  ///   the plugin's notify-only close path, which the embedding runtime's
+  ///   close chain drains into a vetoable `CloseRequested` (the
+  ///   unvetoed leg then performs the physical destroy). For webviews
+  ///   created without a window id (`0`) neither route exists: the
+  ///   `close-window.invalid` navigation is intercepted and swallowed, and
+  ///   `window.close()` is a no-op (the bootstrap main window is
+  ///   system-managed).
   fn with_window_id(self, window_id: i64) -> Self;
 
   /// Enables HTTPS scheme for custom protocols.
@@ -2054,6 +2179,18 @@ pub trait WebViewBuilderExtOhos {
   /// Must be called before `build()`. The runtime is obtained from
   /// `tao::platform::ohos::WindowExtOpenHarmony::bridge_runtime()`.
   fn with_bridge_runtime(self, runtime: openharmony_ability::BridgeRuntime) -> Self;
+
+  /// Registers a callback fired when the page enters or exits element fullscreen
+  /// (ArkWeb `onFullScreenEnter`/`onFullScreenExit`, i.e. `requestFullscreen()`).
+  /// The callback receives `true` on enter and `false` on exit. Must be called
+  /// before `build()`.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony:** delivered through the webview bridge
+  ///   `fullscreen-change` ack event; gated by the create-time subscription
+  ///   snapshot, so without this handler ArkTS never forwards fullscreen events.
+  fn with_fullscreen_changed_handler(self, callback: impl Fn(bool) + 'static) -> Self;
 }
 
 #[cfg(target_env = "ohos")]
@@ -2075,6 +2212,11 @@ impl WebViewBuilderExtOhos for WebViewBuilder<'_> {
 
   fn with_bridge_runtime(mut self, runtime: openharmony_ability::BridgeRuntime) -> Self {
     self.platform_specific.bridge_runtime = Some(runtime);
+    self
+  }
+
+  fn with_fullscreen_changed_handler(mut self, callback: impl Fn(bool) + 'static) -> Self {
+    self.platform_specific.fullscreen_changed_handler = Some(Box::new(callback));
     self
   }
 }
@@ -2191,6 +2333,14 @@ impl WebView {
   /// serialized into a JSON string and passed to the callback function.
   ///
   /// Exception is ignored because of the limitation on windows. You can catch it yourself and return as string as a workaround.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony**: a script that produces no value (`undefined`) reaches
+  ///   the callback as an **empty string**, which is not a JSON serialization
+  ///   product (a thrown JS exception still arrives as the literal `"null"`).
+  ///   Missing-value detection written against WebView2's `"null"` will
+  ///   misfire here.
   pub fn evaluate_script_with_callback(
     &self,
     js: &str,
@@ -2200,6 +2350,21 @@ impl WebView {
   }
 
   /// Launch print modal for the webview content.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **OpenHarmony**: returns `Err` while a page load is in flight — the
+  ///   gate is the CURRENT load, not only the first one: the flag resets on
+  ///   every `onPageBegin` and sets on the matching `onPageEnd`, so a call
+  ///   made during any navigation (begin→end window) errs, not just one
+  ///   made before the first load (a state gate no other backend has —
+  ///   webview2 evaluates `window.print()`, webkitgtk always returns `Ok`,
+  ///   wkwebview runs a print operation). The error text names ArkTS's
+  ///   "onPageEnd"; the Rust-level equivalent is
+  ///   [`PageLoadEvent::Finished`] delivered to
+  ///   [`WebViewBuilder::with_on_page_load_handler`]. After an `Ok`,
+  ///   later failures (including a denied print permission) are only logged
+  ///   and cannot be observed from the return value.
   pub fn print(&self) -> Result<()> {
     self.webview.print()
   }
@@ -2223,6 +2388,15 @@ impl WebView {
   /// ## Platform-specific
   ///
   /// - **Android**: Not supported.
+  /// - **OpenHarmony**: the cookie is delivered through ArkWeb's
+  ///   `configCookieSync` with a target URL derived from the cookie's `Domain`
+  ///   attribute (always sent as `https://<domain>`), falling back to the
+  ///   current page URL when the cookie carries no domain — read through the
+  ///   same freshness route as `url()`/`cookies()` (main-thread sync refresh;
+  ///   worker/uninitialized threads keep the page-begin/end event cache, so
+  ///   the fallback there is the last page-begin/end URL). With neither (no
+  ///   `Domain` and no page loaded yet) the call returns an error — the cookie
+  ///   is not dispatched.
   pub fn set_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
     self.webview.set_cookie(cookie)
   }
@@ -2232,6 +2406,12 @@ impl WebView {
   /// ## Platform-specific
   ///
   /// - **Android**: Not supported.
+  /// - **OpenHarmony**: Not supported (a logged no-op returning `Ok(())`).
+  ///   ArkWeb's cookie manager (`@ohos.web.webview`) exposes only fetch /
+  ///   config / bulk-clear (all cookies or all session cookies) APIs and no
+  ///   single-cookie deletion, and the webview bridge exposes no action for
+  ///   one; wry deliberately does not fall back to a bulk clear, since
+  ///   deleting cookies the caller did not ask for is not acceptable.
   pub fn delete_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
     self.webview.delete_cookie(cookie)
   }
@@ -2241,6 +2421,12 @@ impl WebView {
   /// ## Platform-specific
   ///
   /// - **Android / iOS:** Not supported.
+  /// - **OpenHarmony**: a call issued before the create handshake completes is
+  ///   queued and replayed afterwards. Combined with
+  ///   [`WebView::close_devtools`] this is asymmetric: a queued `open` wins
+  ///   over an earlier `close`, so the inspector may end up open even though
+  ///   the last API call was `close_devtools` — call `close_devtools` again
+  ///   once the handshake has completed.
   #[cfg(any(debug_assertions, feature = "devtools"))]
   pub fn open_devtools(&self) {
     self.webview.open_devtools()
@@ -2251,6 +2437,12 @@ impl WebView {
   /// ## Platform-specific
   ///
   /// - **Windows / Android / iOS:** Not supported.
+  /// - **OpenHarmony**: a call issued before the create handshake completes
+  ///   only records the close intent — the queued replay of an earlier
+  ///   [`WebView::open_devtools`] still wins. After the handshake, if the
+  ///   bridge call fails, the open-state flag has already been flipped to
+  ///   `false`, so [`WebView::is_devtools_open`] can disagree with the real
+  ///   engine state.
   #[cfg(any(debug_assertions, feature = "devtools"))]
   pub fn close_devtools(&self) {
     self.webview.close_devtools()
@@ -2273,6 +2465,38 @@ impl WebView {
   /// - **Android**: Not supported.
   /// - **macOS**: available on macOS 11+ only.
   /// - **iOS**: available on iOS 14+ only.
+  /// - **OpenHarmony**: the only backend that rewrites the caller's input at
+  ///   this entry. The target is honored as an ABSOLUTE value for the
+  ///   programmatic path: ArkWeb's `WebviewController.zoom()` is
+  ///   multiplicative (device-measured), so wry tracks the current level
+  ///   cache-on-set and sends `factor = target / model` — `zoom(1.0)`
+  ///   restores 100% after an earlier `zoom(1.5)`. A positive finite target
+  ///   is silently clamped to ArkWeb's effective window `[1.0, 4.0]` before
+  ///   the conversion (webview2/webkitgtk/wkwebview forward it as-is), so
+  ///   zooming below 1.0 is impossible. `0.0` and negative finite factors
+  ///   are not clamped, not written to the model, and rejected by neither
+  ///   wry nor the plugin: they are forwarded as `target / model` (the
+  ///   model is left unchanged for them, so the wire value is the caller's
+  ///   verbatim value only while the model is still the 1.0 seed — e.g.
+  ///   `zoom(2.0)` then `zoom(-3.0)` sends `-1.5`); the ArkWeb-side
+  ///   behavior for those is outside this contract;
+  ///   `NaN`/±inf pass through and are rejected by the handle layer's
+  ///   precheck. ArkWeb itself can reject the call when the Web component's
+  ///   `zoomAccess` is off (the plugin pins it on at webview build). Drift
+  ///   (disclosed): native zoom paths — pinch gestures and the
+  ///   engine-native Ctrl+=/- accelerators — change the actual level
+  ///   without updating wry's model, and an ASYNC `set_zoom` failure
+  ///   (logged at `warn`) likewise leaves the model optimistic after it
+  ///   was advanced on dispatch, so a programmatic zoom issued after
+  ///   either computes its factor against a stale baseline. The applied
+  ///   outcome is not observable from the return value alone, in three
+  ///   tiers: a refused dispatch (queue full / dead pump / failed
+  ///   create) returns `Err`; an async `set_zoom` failure logs at `warn`
+  ///   on every build; and an op dispatched onto an already-ready
+  ///   handle whose pump thread then proves dead is lost silently —
+  ///   `Ok` was returned, the task never runs, nothing logs. Scale
+  ///   changes themselves are observable only in debug builds (release
+  ///   builds register no scale-change consumer).
   pub fn zoom(&self, scale_factor: f64) -> Result<()> {
     self.webview.zoom(scale_factor)
   }
@@ -2370,11 +2594,20 @@ impl WebView {
   ///     applied.
   ///
   ///   `set_bounds` is not a creation path: it writes the requested
-  ///   geometry, except that tauri-runtime-wry's `i32::MIN` sentinel
+  ///   geometry, except that a dead bridge pump returns Err and writes
+  ///   nothing into the cache, and that
+  ///   tauri-runtime-wry's `i32::MIN` sentinel
   ///   components (partial updates) never enter the cache - a sentinel
   ///   component keeps its previously cached value while the set components
   ///   of the same request update theirs (per-component, matching the ArkTS
-  ///   render granularity). That per-component merge holds only within one
+  ///   render granularity). A NON-FINITE component (NaN / ±inf - reachable
+  ///   only from a hand-crafted `LogicalPosition` / `LogicalSize`; a
+  ///   `Physical` variant widens from integers and can never be
+  ///   non-finite) is screened the same way: it counts as "not set" and
+  ///   keeps its cached value, instead of leaving `bounds()` readers with
+  ///   a NaN / ±inf component until a later real write overwrites it (the
+  ///   dispatched request still carries the raw value - the ArkTS render
+  ///   layer's behavior on non-finite geometry is outside this contract). That per-component merge holds only within one
   ///   dpi variant: when an incoming position or size axis carries a
   ///   different variant than the cached one (Logical vs Physical), the axis
   ///   is merged as a whole - a partial write (a sentinel component present
@@ -2420,7 +2653,13 @@ impl WebView {
   /// OpenHarmony: the OHOS backend forwards the request to the ArkTS render
   /// layer, which applies position AND size for a full request and skips
   /// `i32::MIN` sentinel components on partial requests (tauri-runtime-wry's
-  /// SetSize/SetPosition updates, issue Eulogizethesun/tauri#241); for a
+  /// SetSize/SetPosition updates, issue Eulogizethesun/tauri#241). A dead
+  /// bridge pump is the exception: the call returns Err and writes nothing
+  /// into the cache — neither the cache nor the render layer sees the
+  /// request (the dead-pump arm of the cache contract documented on
+  /// [`WebView::bounds`]). NaN / ±inf
+  /// components are screened on the cache read-back the same way as the
+  /// sentinel (counted as "not set", see [`WebView::bounds`]). For a
   /// child webview the first `set_bounds` is an explicit-to-explicit geometry
   /// update - the create geometry was already written (for children even the
   /// 200x200 default is written as real layout), so the node is never in
@@ -2454,6 +2693,9 @@ impl WebView {
   /// ## Platform-specific:
   ///
   /// - **Android**: Not implemented.
+  /// - **OpenHarmony**: Not implemented (the bridge exposes no
+  ///   blur/parent-focus op). The call is a no-op that leaves focus where it
+  ///   is -- it does NOT focus the webview.
   pub fn focus_parent(&self) -> Result<()> {
     self.webview.focus_parent()
   }
@@ -2758,6 +3000,13 @@ pub trait WebViewExtOhos {
   /// (8.27x11.69in, zero margins, shouldPrintBackground=true).
   ///
   /// `callback` receives `true` when the PDF was written to `path`.
+  ///
+  /// Returns `Err` while a page load is in flight (the same `page_loaded`
+  /// gate as [`WebView::print`] — the CURRENT load, not only the first:
+  /// the flag resets on every `onPageBegin` and sets on the matching
+  /// `onPageEnd`, so a call during any navigation's begin→end window
+  /// errs); the error text names ArkTS's "onPageEnd", whose Rust-level
+  /// equivalent is [`PageLoadEvent::Finished`].
   fn create_pdf(
     &self,
     path: &str,
