@@ -13,9 +13,9 @@ use http::{Request, Response, Uri};
 use openharmony_ability::MainThreadStatus;
 use openharmony_ability_plugin_webview::{
   Either, WebviewCallbacksBuilder, WebviewClient, WebviewCreateRequest,
-  WebviewDownloadStartResponse, WebviewHandle, WebviewHttpsInterceptResponse,
-  WebviewInitializationScript, WebviewJavascriptProxyBuilder, WebviewPdfConfig, WebviewProtocol,
-  WebviewProtocolOptions, WebviewStyle,
+  WebviewDownloadStartResponse, WebviewFullScreenChangeEvent, WebviewHandle,
+  WebviewHttpsInterceptResponse, WebviewInitializationScript, WebviewJavascriptProxyBuilder,
+  WebviewPdfConfig, WebviewProtocol, WebviewProtocolOptions, WebviewStyle,
 };
 
 /// Re-exported so the runtime layer (`tauri-runtime-wry`) can register the
@@ -203,13 +203,27 @@ fn size_components(s: dpi::Size) -> (f64, f64) {
 /// cached axis is kept wholesale (conservative, the pre-F5 whole-axis
 /// behavior).
 ///
-/// The dispatched `PendingOp::SetBounds` is unaffected either way: the wire
-/// carries the vp-converted request and the ArkTS render layer does its own
-/// sentinel skipping; this merge only governs the read-back bookkeeping.
+/// Review #29 (NaN / ±inf screening): a NON-FINITE component counts as "not
+/// set", exactly like the sentinel. The merge used to judge only
+/// `!= I32_MIN_SENTINEL`, so a NaN / ±inf component (reachable input class:
+/// only a hand-crafted `LogicalPosition` / `LogicalSize` — a `Physical`
+/// variant widens from i32/u32 and can never be non-finite) passed the
+/// sentinel test and was written into the cache verbatim, leaving
+/// `bounds()` readers with a NaN / ±inf component until some later real
+/// `set_bounds` overwrote it. With the gate the component keeps its cached
+/// value instead — the same "unset component" semantics the sentinel path
+/// already documents. Boundary (disclosed): this gate governs the cache
+/// read-back only, like the sentinel screening — the dispatched
+/// `PendingOp::SetBounds` still carries the raw vp conversion, and the ArkTS
+/// render layer's behavior on non-finite geometry is a device-side question
+/// outside this contract.
 fn merge_bounds_into_cache(cache: &mut Rect, incoming: Rect) {
   let (ix, iy) = position_components(incoming.position);
-  let x_set = ix != I32_MIN_SENTINEL;
-  let y_set = iy != I32_MIN_SENTINEL;
+  // Review #29: `is_finite` screens NaN / ±inf alongside the sentinel —
+  // NaN != sentinel, so the old check alone classified non-finite input as
+  // "set".
+  let x_set = ix != I32_MIN_SENTINEL && ix.is_finite();
+  let y_set = iy != I32_MIN_SENTINEL && iy.is_finite();
   match (&mut cache.position, incoming.position) {
     // Same-variant: true per-component merge - the units are comparable.
     (dpi::Position::Logical(c), dpi::Position::Logical(i)) => {
@@ -239,8 +253,8 @@ fn merge_bounds_into_cache(cache: &mut Rect, incoming: Rect) {
     }
   }
   let (iw, ih) = size_components(incoming.size);
-  let w_set = iw != I32_MIN_SENTINEL;
-  let h_set = ih != I32_MIN_SENTINEL;
+  let w_set = iw != I32_MIN_SENTINEL && iw.is_finite();
+  let h_set = ih != I32_MIN_SENTINEL && ih.is_finite();
   match (&mut cache.size, incoming.size) {
     (dpi::Size::Logical(c), dpi::Size::Logical(i)) => {
       if w_set {
@@ -436,8 +450,10 @@ impl BridgeExecutor {
   ///   after spawning, the pre-handshake queue arm before enqueueing) and
   ///   release the intent on a dead pump, and the create drain releases it
   ///   when its replay could never be polled;
-  /// - the `set_bounds` cache write, skipped on a dead pump so `bounds()`
-  ///   never reports set_bounds geometry the render layer never applied
+  /// - the `set_bounds` cache write - its production path
+  ///   ([`set_bounds_with_cache`]) checks the pump and returns Err on a
+  ///   dead pump BEFORE writing the cache, so `bounds()` never reports
+  ///   set_bounds geometry the render layer never applied
   ///   (the create-time seed write is the disclosed exception - it seeds
   ///   the cache with the builder bounds before any application exists;
   ///   see the two MAIN creation rows on `WebView::bounds` whose cache
@@ -483,7 +499,22 @@ enum PendingOp {
   LoadUrlWithHeaders(String, std::collections::BTreeMap<String, String>),
   LoadHtml(String),
   Reload,
-  Zoom(f64),
+  /// The multiplicative ArkWeb factor wry derived from the absolute zoom
+  /// target (factor = target / model at call time — see
+  /// [`InnerWebView::zoom`]). Carries no model state of its own: the model
+  /// is advanced at the `zoom` entry only after the dispatch succeeds
+  /// (write-after-success under the one `zoom_model` lock — review
+  /// W29R-8), so pre-handshake queued factors replay self-consistently
+  /// (each was computed against the model as of its own call, and the
+  /// factors telescope to the last target whichever order they land in).
+  /// A dispatch Err never writes the model (the op never entered the
+  /// queue, so the baseline stays put — there is nothing to roll back);
+  /// an ASYNC `set_zoom` failure (this arm's Err) leaves the model
+  /// optimistic — disclosed stale-baseline class, same as the native
+  /// pinch/hotkey drift.
+  Zoom {
+    factor: f64,
+  },
   SetBackgroundColor(String),
   SetVisible(bool),
   SetBounds(f64, f64, f64, f64),
@@ -510,6 +541,129 @@ enum PendingOp {
   SetDevtools(Arc<AtomicBool>),
 }
 
+/// Review #41: settle window for the orphaned print-temp sweep below, in
+/// seconds past the create-pdf OR print failure that scheduled it (review
+/// W29-13 added the print arm). The ArkTS `create-pdf` operation is
+/// NOT cancelled by the bridge timeout (JS has no cooperative cancellation),
+/// and its `openSync(CREATE|TRUNC)` RE-CREATES the file after an immediate
+/// delete — so the sweep must wait for the in-flight write to settle. The
+/// 60s heavy-action budget (companion `snapshot_call_options`,
+/// plugin-webview) has already elapsed when this runs only on the TIMEOUT
+/// path (180s total there); an ArkTS quick `success:false` — or a failure
+/// that surfaces before the call even runs — fires at ~t=0, so its sweep
+/// runs ~120s past the failure. 120s in both shapes leaves a
+/// generous margin for the still-running ArkTS write before the sweep.
+const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
+
+/// Review #41: best-effort delayed sweep for the `wry_print_*.pdf` temp file
+/// of a FAILED `create-pdf` step or a FAILED `print` step (review W29-13
+/// added the print arm: a print that fails before the ArkTS `printPdf` body
+/// runs never reaches printPdf's own `unlinkSync`). The ArkTS-side
+/// `unlinkSync` lives only in
+/// `printPdf`'s cleanup, and `printPdf` is only reached by the "print" action
+/// — which the failed-create-pdf arm skips — so without this sweep a
+/// create_pdf failure (including the bridge's 60s timeout) leaves the temp
+/// file in the sandbox forever: the ArkTS op is not cancelled by the timeout
+/// and still writes the file afterwards, with nobody left to delete it.
+///
+/// Race constraint (disclosed): because that late ArkTS write RE-CREATES the
+/// file after any earlier delete, an immediate sweep would be undone — hence
+/// the delayed sweep ([`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically
+/// slow ArkTS write that settles AFTER the sweep can still recreate the file
+/// and leak it; that residual window is accepted rather than guarded (a
+/// callback-chained cleanup would need a new bridge API). The sweep is
+/// best-effort: NotFound is success, any other removal error is logged at
+/// debug level only.
+fn schedule_print_temp_cleanup(path: &str) {
+  let path = path.to_string();
+  let spawned = std::thread::Builder::new()
+    .name("wry-print-temp-cleanup".into())
+    .spawn(move || {
+      std::thread::sleep(std::time::Duration::from_secs(
+        PRINT_TEMP_CLEANUP_DELAY_SECS,
+      ));
+      match std::fs::remove_file(&path) {
+        Ok(()) => {
+          log::debug!("[wry] removed orphaned print temp file: {}", path);
+        }
+        // The ArkTS op failed without writing anything (or another sweep got
+        // there first) — nothing to clean.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+          log::debug!(
+            "[wry] failed to remove orphaned print temp file '{}': {}",
+            path,
+            e
+          );
+        }
+      }
+    });
+  if let Err(e) = spawned {
+    log::warn!("[wry] could not spawn the print temp cleanup sweep: {}", e);
+  }
+}
+
+/// Review #18: the pure clamp behind [`InnerWebView::zoom`], factored out so
+/// the device UT exercises the exact production formula. A finite factor in
+/// (0, ∞) is clamped to [1.0, 4.0] (webview2 `SetZoomFactor` parity: clamp
+/// instead of reject); 0.0 / negative finite factors are NOT clamped — no
+/// layer rejects them, and they are forwarded as `target / model` (the
+/// tracked model is not written for them, so the wire value equals the
+/// caller's verbatim value only while the model is still the 1.0 seed — see
+/// the `zoom` entry comment) — and NaN / ±inf pass through unclamped so the
+/// handle layer's `is_finite` precheck rejects them instead of wry silently
+/// mapping garbage onto 1.0.
+fn clamp_zoom_target(scale_factor: f64) -> f64 {
+  const MIN_PAGE_ZOOM: f64 = 1.0;
+  const MAX_PAGE_ZOOM: f64 = 4.0;
+  if scale_factor > 0.0 && scale_factor.is_finite() {
+    scale_factor.clamp(MIN_PAGE_ZOOM, MAX_PAGE_ZOOM)
+  } else {
+    scale_factor
+  }
+}
+
+/// Review W29R-8: the compute + dispatch + model-write transition behind
+/// [`InnerWebView::zoom`], factored out of the inherent method exactly like
+/// [`dispatch_or_queue_op`] / [`set_bounds_with_cache`] so a UT can drive the
+/// REAL lock discipline (the dispatch closure runs while `zoom_model` is
+/// held; the model is written only after a successful dispatch) without a
+/// live NAPI bridge — `InnerWebView` has no NAPI-free constructor. The
+/// parameters are exactly the state the method touches — no test-only seam.
+/// Lock order is only `zoom_model → pending_ops` (the production closure
+/// calls `dispatch_or_queue` inside the held lock; nothing takes the two in
+/// reverse), so the write-after-dispatch placement cannot deadlock and
+/// concurrent `zoom()` calls serialize at the lock.
+fn zoom_transition(
+  zoom_model: &Mutex<f64>,
+  input: f64,
+  dispatch: &mut dyn FnMut(f64) -> Result<()>,
+) -> Result<()> {
+  let target = clamp_zoom_target(input);
+  let mut model = zoom_model.lock().unwrap();
+  let factor = target / *model;
+  let result = dispatch(factor);
+  if result.is_ok() && input > 0.0 && input.is_finite() {
+    *model = target;
+  }
+  result
+}
+
+/// Review #18: the wry-owned hop of the element-fullscreen chain — the
+/// registration closure [`InnerWebView::new_inner`] installs via
+/// `on_fullscreen_change`. Factored out so the device UT can drive the exact
+/// payload mapping: the wry hop forwards `entering` VERBATIM (enter=true /
+/// exit=false, Windows `ContainsFullScreenElementChanged` parity) and adds
+/// nothing. The upstream legs (ArkTS `onFullScreenEnter`/`Exit` → ability
+/// `dispatch_fullscreen_change`, guarded by `controller::is_current`) are
+/// crate-internal to plugin-webview and have no in-repo test seam — this UT
+/// covers the one leg wry owns.
+fn fullscreen_forwarder(
+  handler: Arc<SendSyncBox<Box<dyn Fn(bool)>>>,
+) -> impl Fn(WebviewFullScreenChangeEvent) + Send + Sync + 'static {
+  move |event| (handler.0)(event.entering)
+}
+
 impl PendingOp {
   async fn execute(self, handle: &WebviewHandle) {
     match self {
@@ -533,9 +687,26 @@ impl PendingOp {
           log::warn!("[wry] pending reload failed: {}", e);
         }
       }
-      PendingOp::Zoom(scale) => {
-        if let Err(e) = handle.set_zoom(scale).await {
+      PendingOp::Zoom { factor } => {
+        if let Err(e) = handle.set_zoom(factor).await {
           log::warn!("[wry] pending set_zoom failed: {}", e);
+          // ArkWeb *can* reject a zoom call: the Web component's zoomAccess
+          // switch gates WebviewController.zoom() as well as gesture zoom,
+          // and a false value surfaces here as "Function not enabled"
+          // (1125 regression — zoomAccess was wrongly tied to
+          // zoom_hotkeys_enabled; the plugin now sets zoomAccess(true) at
+          // webview build). Only positive finite factors were pre-clamped to
+          // [1.0, 4.0] at the `zoom` entry (see `clamp_zoom_target`): 0.0 and
+          // negative finite factors BYPASS the clamp and reach ArkWeb as
+          // `target / model` (the model was not advanced for them — the
+          // caller's verbatim value only while the model is still the 1.0
+          // seed), and NaN / ±inf are rejected by the handle layer's
+          // `is_finite` precheck — surfacing HERE as the Err arm. The
+          // tracked model was already advanced at the `zoom` entry (after
+          // its dispatch succeeded); this late failure leaves it optimistic
+          // (the zoom never applied), the same stale-baseline class as the
+          // native pinch/hotkey drift — nothing is rolled back here because
+          // the entry cannot observe this async outcome.
         }
       }
       PendingOp::SetBackgroundColor(color) => {
@@ -571,8 +742,28 @@ impl PendingOp {
       PendingOp::Print(path) => {
         if let Err(e) = handle.create_pdf(&path, None).await {
           log::warn!("[wry] pending create_pdf failed: {}", e);
+          // Review #41: the failed create-pdf arm skips `print`, which is the
+          // only path that schedules the ArkTS-side temp-file cleanup — and
+          // the ArkTS create-pdf op keeps running past this failure (bridge
+          // timeouts do not cancel it) and still writes the file. Schedule
+          // the delayed best-effort sweep so the temp file does not stay in
+          // the sandbox forever.
+          schedule_print_temp_cleanup(&path);
         } else if let Err(e) = handle.print(&path).await {
           log::warn!("[wry] pending print failed: {}", e);
+          // Review W29-13: the print call can fail BEFORE the ArkTS
+          // `printPdf` body runs — an inactive bridge context, a disposed
+          // surface, or a transport failure (any failure that surfaces
+          // before the ArkTS body executes; the current ability head's
+          // printPdf does not consult a controller entry, so a controller
+          // race is not one of them) — and that
+          // failure path never reaches printPdf's own `unlinkSync`, so the
+          // temp PDF would leak exactly like the create-pdf arm above. When
+          // printPdf DID run and failed, its cleanup already removed the
+          // file and this sweep is a harmless no-op (NotFound = success);
+          // when a print is still in flight elsewhere the 120s settle
+          // window covers it.
+          schedule_print_temp_cleanup(&path);
         }
       }
       PendingOp::Eval(js, callback) => {
@@ -589,6 +780,14 @@ impl PendingOp {
       }
       PendingOp::CreatePdf(path, config, callback) => {
         let result = handle.create_pdf(&path, config).await;
+        // Review #28: the failure arm used to be the only execute() arm without
+        // a warn — callback(false) is observable but carries no cause, so the
+        // hilog line is the only troubleshooting lead (bridge timeout vs
+        // PRINT-flow engine error vs path/IO failure). Same shape as the
+        // SetCookie/Eval arms above.
+        if let Err(e) = &result {
+          log::warn!("[wry] create_pdf failed: {}", e);
+        }
         let success = result.is_ok();
         if let Some(cb) = callback {
           cb(success);
@@ -724,6 +923,25 @@ pub(crate) struct InnerWebView {
   page_loaded: Arc<AtomicBool>,
   url_cache: Arc<Mutex<String>>,
   bounds_cache: Mutex<Rect>,
+  /// Tracked model of this webview's current ArkWeb page zoom, used by
+  /// [`InnerWebView::zoom`] to convert wry's absolute `zoom` contract into
+  /// ArkWeb's multiplicative `WebviewController.zoom()` input (factor =
+  /// target / model, then model = target — write-after-dispatch, all under
+  /// the one `zoom_model` lock, see [`zoom_transition`]). Seeded at 1.0
+  /// (the default page
+  /// zoom) because ArkWeb exposes no zoom getter — the zoom family is
+  /// setters only (`zoom` / `zoomIn` ×1.25 / `zoomOut` ×0.8) — so the
+  /// current level has to be tracked cache-on-set. Drift disclosure (the
+  /// same class the 2026-11-12 model had): ArkWeb-native zoom paths outside
+  /// wry — pinch gestures and the engine-native Ctrl+=/- accelerators —
+  /// change the actual level without touching this model, so a programmatic
+  /// zoom issued after a native zoom computes its factor against a stale
+  /// baseline. A dispatch failure never writes the model (the op never
+  /// entered the queue — review W29R-8 removed the rollback window), but
+  /// an async `set_zoom` failure
+  /// surfaces after the model already advanced — that leaves the model
+  /// optimistic, the same stale-baseline class.
+  zoom_model: Mutex<f64>,
   /// Per-webview devtools open-state flag (#253) - written by `open_devtools`
   /// / `close_devtools`, read by `is_devtools_open`. It mirrors the actual
   /// open state, not the request intent: set on a success-shaped open path
@@ -745,6 +963,16 @@ pub(crate) struct InnerWebView {
   // and child webviews ([`InnerWebView::dispose_child`]); child-only behavior
   // that remains (initial bounds conversion) uses the `new_inner` parameter.
   disposed: AtomicBool,
+  /// Review #21: the create-path https-rewrite inputs captured at build time
+  /// (empty unless `use_https` was on AND custom protocols were registered —
+  /// exactly the create-path gate). Runtime navigations
+  /// ([`InnerWebView::load_url`] / [`InnerWebView::load_url_with_headers`])
+  /// run the same rewrite through these names, so a runtime navigation of a
+  /// `<protocol>://` URL lands on the same rewritten
+  /// `https://<protocol>.localhost` origin the initial load used instead of
+  /// splitting the two loads across origins (localStorage /
+  /// secure-context divergence).
+  https_rewrite_protocols: Vec<String>,
 }
 
 /// m5: failed-create cleanup -- a queued `SetDevtools` can never replay once
@@ -780,6 +1008,31 @@ fn failed_create_cleanup(guard: &mut Vec<PendingOp>) {
   guard.clear();
 }
 
+/// Review #2: rollback for the SYNCHRONOUS early-exit arms of
+/// [`InnerWebView::new_inner`] — the `?` sites that sit after
+/// `callbacks_builder.build()` (the callbacks bundle is already registered)
+/// but before the async `create` is spawned, so the create-Err arm's
+/// `rollback_registrations` (which owns cleanup for everything registered on
+/// this attempt) can never run for them. Without this, a failure at any of
+/// those sites leaks the registered callbacks bundle (including captured
+/// handlers), the queued js-proxy declaration, and any per-webview scheme
+/// bindings that were already installed — until process end.
+///
+/// Same semantics as the async create-Err arm: per-webview registry entries
+/// are removed, process-wide scheme declarations are intentionally kept
+/// (shared across webviews, idempotent). `stage` is failure-site context for
+/// the log line only.
+fn rollback_sync_registrations(client: &WebviewClient, id: &str, stage: &str) {
+  if let Err(rollback_err) = client.rollback_registrations(id) {
+    log::warn!(
+      "[wry] rollback of registry entries after '{}' failure for '{}' failed: {}",
+      stage,
+      id,
+      rollback_err
+    );
+  }
+}
+
 /// PR review fix W1: the pre-handshake open queue attempt, factored out of
 /// [`InnerWebView::open_devtools`]'s `None` arm so the device UT exercises the
 /// REAL open_devtools-layer failure handling (not just `dispatch_or_queue_op`).
@@ -794,6 +1047,7 @@ fn queue_pre_handshake_open(
   handle: &OnceLock<WebviewHandle>,
   creation_error: &std::sync::Mutex<Option<String>>,
   runtime: &BridgeExecutor,
+  disposed: &AtomicBool,
   flag: &Arc<AtomicBool>,
 ) {
   if let Err(e) = dispatch_or_queue_op(
@@ -801,6 +1055,7 @@ fn queue_pre_handshake_open(
     handle,
     creation_error,
     runtime,
+    disposed,
     // #253: the queueing webview's open-state flag travels with the op --
     // the replay sets it on success and every never-replayed path clears it.
     PendingOp::SetDevtools(Arc::clone(flag)),
@@ -814,6 +1069,17 @@ fn queue_pre_handshake_open(
     );
   }
 }
+
+/// Review #17: the bound on the pre-handshake op queue
+/// ([`dispatch_or_queue_op`]). The queue only drains once the create
+/// handshake completes, so without a cap an embedding loop dispatching
+/// while create is pending grows it without bound (each `Eval` carries a
+/// JS string and a callback closure). 1024 is far above any legitimate
+/// pre-handshake traffic (setup hooks issue single-digit op counts: an
+/// open_devtools, an initial zoom/navigation, a few evals) while bounding
+/// the memory a pathological caller can pin; the refusal is an explicit
+/// Err, not a silent drop.
+const PRE_HANDSHAKE_QUEUE_CAP: usize = 1024;
 
 /// m4: the dispatch-or-queue decision + enqueue, factored out of the inherent
 /// method so the device UT exercises the REAL production path (queue /
@@ -830,16 +1096,77 @@ fn queue_pre_handshake_open(
 /// [`queue_pre_handshake_open`] release the process-level intent (making the
 /// synchronous-Err claim true on the queue arm too); for every other op it
 /// turns a silent never-replayed queue entry into a surfaced error.
+///
+/// Review #15 (ordering contract): post-ready ops are dispatched as
+/// INDEPENDENT spawned tasks — no cross-op ordering is contractual. The
+/// pre-handshake queue replays strictly sequentially (one drain task awaiting
+/// each op in queue order), so a sequence issued before the handshake
+/// preserves its order; the same sequence issued after the handshake does
+/// NOT contractually: observed arrival order rides the bridge executor's
+/// single pump thread (spawn order ≈ poll start order), an implementation
+/// detail rather than an API guarantee. Callers whose ops depend on each
+/// other's effects must not rely on back-to-back call order — e.g.
+/// `load_url` followed by an `eval` that inspects the new page's DOM: an
+/// arrival-order flip runs the eval against the OLD page. (Programmatic
+/// zooms are the order-INSENSITIVE case under the tracked-model design:
+/// each call's factor is computed at call time and the factors telescope,
+/// so any arrival order lands on the same final level.)
+///
+/// Review #16 (disposal fence): ops ARRIVING after
+/// [`InnerWebView::dispose_child`] set the fence are refused with an Err
+/// instead of being dispatched onto a torn-down webview (where they would
+/// surface only as an async bridge Err logged at warn, while the caller had
+/// already received `Ok(())`) — the op-side counterpart of the event side's
+/// `controller::is_current` stale-dispatch guard. The `Remove` op itself is
+/// exempt: it IS the disposal teardown signal and is dispatched BY
+/// `dispose_child` after the fence is set. Boundary (disclosed): ops queued
+/// BEFORE the fence still replay through the create drain — they were
+/// accepted pre-dispose, mirroring the event side's in-flight events; the
+/// fence governs the arrival point only.
+///
+/// Review #17 (queue cap): the pre-handshake queue is bounded by
+/// [`PRE_HANDSHAKE_QUEUE_CAP`]. The queue is replayed only once the create
+/// handshake completes, so an embedding loop dispatching while create stays
+/// pending (each `Eval` carrying a JS string and a callback closure) could
+/// otherwise grow it without bound; beyond the cap the op is refused with an
+/// Err — the same synchronous-refusal shape as the creation-failed and
+/// dead-pump arms (which also means the devtools open releases its intent,
+/// see [`queue_pre_handshake_open`]). The cap sits AFTER the dead-pump check:
+/// a dead pump is the more precise refusal and fires first.
+///
+/// Review W29-9 (Remove exemption): the cap EXEMPTS [`PendingOp::Remove`].
+/// Without the exemption a `dispose_child` against a full queue was
+/// refused; the create could still succeed later and replay the other 1024
+/// ops, but the teardown never arrived — the ArkTS `Web` component leaked
+/// permanently. A webview's `Remove` is bounded by the dispose fence (the
+/// idempotent `dispose_once` gate admits at most one), so exempting it
+/// cannot grow the queue unboundedly; refused-with-Err remains the honest
+/// answer for the other two refusal arms (creation failed: no ArkTS
+/// webview exists to leak; dead pump: the queue can never drain, so a
+/// queued Remove would never replay either).
 fn dispatch_or_queue_op(
   pending_ops: &std::sync::Mutex<Vec<PendingOp>>,
   handle: &OnceLock<WebviewHandle>,
   creation_error: &std::sync::Mutex<Option<String>>,
   runtime: &BridgeExecutor,
+  disposed: &AtomicBool,
   op: PendingOp,
 ) -> Result<()> {
+  // Review #16: the disposal fence. Checked BEFORE the queue lock is taken —
+  // no lock interplay with dispose_child, which sets the fence and then
+  // dispatches the exempt `Remove`.
+  if !matches!(op, PendingOp::Remove) && disposed.load(Ordering::SeqCst) {
+    return Err(Error::OpenHarmonyWebviewError(
+      "webview disposed; the op would never be applied".into(),
+    ));
+  }
   let mut guard = pending_ops.lock().unwrap();
   if let Some(handle) = handle.get() {
-    // Handle is ready -- release lock and spawn
+    // Handle is ready -- release lock and spawn.
+    //
+    // Review #15: this arm is the "no cross-op ordering is contractual"
+    // surface — each op becomes its own task here (see the fn doc for the
+    // contract and the pre-handshake contrast).
     let handle = handle.clone();
     drop(guard);
     runtime.spawn(async move {
@@ -858,6 +1185,15 @@ fn dispatch_or_queue_op(
     Err(Error::OpenHarmonyWebviewError(
       "bridge runtime pump thread is dead; the queued op would never be replayed".into(),
     ))
+  } else if guard.len() >= PRE_HANDSHAKE_QUEUE_CAP && !matches!(op, PendingOp::Remove) {
+    // Review #17: bound the pre-handshake queue (see the fn doc). Review
+    // W29-9: `Remove` is exempt — the dispose teardown must be accepted
+    // even against a full queue, or a later-successful create replays the
+    // queued ops onto a webview whose ArkTS component is never torn down.
+    Err(Error::OpenHarmonyWebviewError(format!(
+      "pre-handshake queue is full ({} ops); refusing to grow it without bound while create is still pending",
+      PRE_HANDSHAKE_QUEUE_CAP
+    )))
   } else {
     // Not ready -- queue for replay after create
     guard.push(op);
@@ -877,6 +1213,7 @@ fn set_bounds_with_cache(
   handle: &OnceLock<WebviewHandle>,
   creation_error: &std::sync::Mutex<Option<String>>,
   runtime: &BridgeExecutor,
+  disposed: &AtomicBool,
   bounds_cache: &Mutex<Rect>,
   bounds: Rect,
 ) -> Result<()> {
@@ -891,21 +1228,28 @@ fn set_bounds_with_cache(
     handle,
     creation_error,
     runtime,
+    disposed,
     PendingOp::SetBounds(x, y, w, h),
   )?;
   // ability-F6: the cache write skips sentinel components (the
   // tauri-runtime-wry partial-bounds wire, issue Eulogizethesun/tauri#241), so
   // `bounds()` readers must never see -2147483648.0 as a real component.
-  // Gate F3: with the pump thread dead the dispatch above is silently lost
-  // (the disclosed bridge-dead surface for non-devtools ops) - skipping the
-  // write keeps `bounds()` from reporting geometry the render layer never
-  // applied. Scope carve-out (PR#26 review round 3): this promise covers the
-  // set_bounds path only - the create-time seed write (Gate F4) is the
-  // disclosed exception: it seeds the cache with the builder bounds before
-  // any render-layer application exists, so on the two MAIN creation rows
-  // documented on `WebView::bounds` the cache does not reflect applied
-  // geometry (the default placeholder row and the requested-but-never-applied
-  // row).
+  // Gate F3 (tauri#256 review): with the pump thread dead the dispatch above
+  // is silently lost (the disclosed bridge-dead surface for
+  // fire-and-forget ops), so this path must NOT return Ok. set_bounds is the
+  // one wire whose Ok promises "the bounds cache now reflects this request"
+  // (with the disclosed exceptions below) — the old warn-and-Ok let the
+  // tauri-runtime-wry auto-resize state machine advance its
+  // bounds-explicitness on the Ok and derive later rates from a stale cache
+  // that still held creation-placeholder geometry (the pin/shrink class of
+  // issue #256). Erroring keeps both sides honest: the op would never
+  // execute AND the cache records nothing. The other ops keep the disclosed
+  // fire-and-forget bridge-dead surface — their Ok makes no cache claim.
+  // First disclosed exception: the create-time seed write (Gate F4) seeds the
+  // cache with the builder bounds before any render-layer application exists,
+  // so on the two MAIN creation rows documented on `WebView::bounds` the
+  // cache does not reflect applied geometry (the default placeholder row and
+  // the requested-but-never-applied row).
   // The second disclosed exception: while the creation handshake is
   // pending, a live pump takes the queue arm (dispatch_or_queue_op
   // queues the op and returns Ok without applying it) yet the cache
@@ -914,13 +1258,13 @@ fn set_bounds_with_cache(
   // completes and the queue drains.
   // TOCTOU residual gap (disclosed): a thread dying right after this
   // check still leaves the cache written but unapplied.
-  if runtime.pump_thread_alive() {
-    merge_bounds_into_cache(&mut bounds_cache.lock().unwrap(), bounds);
-  } else {
-    log::warn!(
-      "[wry] set_bounds: bridge runtime pump thread is dead; the request will never be applied and the bounds cache is left unchanged"
-    );
+  if !runtime.pump_thread_alive() {
+    return Err(Error::OpenHarmonyWebviewError(
+      "bridge runtime pump thread is dead; set_bounds would never be applied and the bounds cache is left unchanged"
+        .into(),
+    ));
   }
+  merge_bounds_into_cache(&mut bounds_cache.lock().unwrap(), bounds);
   Ok(())
 }
 
@@ -988,6 +1332,7 @@ impl InnerWebView {
     let window_id = pl_attrs.window_id.unwrap_or(0);
     let use_https = pl_attrs.use_https;
     let drag_drop_overlay = pl_attrs.drag_drop_overlay;
+    let fullscreen_changed_handler = pl_attrs.fullscreen_changed_handler;
     let bridge_runtime = pl_attrs.bridge_runtime.ok_or_else(|| {
       Error::OpenHarmonyInitError(
         "BridgeRuntime not provided — call with_bridge_runtime() on the builder".into(),
@@ -1022,6 +1367,25 @@ impl InnerWebView {
       callbacks_builder = callbacks_builder.on_navigation_request(move |req| !(handler.0)(req.url));
     }
 
+    // Close-window requests (review #6): deliberately NOT registered. The
+    // shared builder does expose `on_close_window`, but from ArkWeb that Rust
+    // callback is unreachable: the plugin's `handleLoadIntercept` consumes
+    // `http://close-window.invalid` navigations before the generic
+    // `onNavigationRequest` bridge call — the only path that fires the Rust
+    // close-window routing — so a wry-side registration would be a dead
+    // closure whose only observable effect is flipping the create-time
+    // `navigationIntercept` flag (an extra synchronous bridge round trip per
+    // navigation, zero behavior change). What actually works is ArkTS-side:
+    // webviews bound to an OS sub-window (`window_id > 0`, see
+    // `WebViewBuilderExtOhos::with_window_id`) get the plugin's close-window
+    // handler, which notifies the runtime close flow (a vetoable
+    // CloseRequested). For `window_id = 0` webviews the navigation is
+    // intercepted and swallowed with no effect; surfacing a close request to
+    // wry consumers would need both a plugin-side handler for windowless
+    // webviews and a cross-platform `WebViewAttributes` field wry does not
+    // have (webview2's unconditional `window.close` → `DestroyWindow` parity
+    // is therefore not reachable on this backend). Disclosed, not fixed here.
+
     // Title change handler
     if let Some(document_title_changed_handler) = document_title_changed_handler {
       let handler = Arc::new(SendSyncBox(document_title_changed_handler));
@@ -1030,7 +1394,59 @@ impl InnerWebView {
       });
     }
 
+    // Scale-change diagnostic (debug builds only, review #13): ArkWeb's
+    // `onScaleChange` fires for every zoom change source — programmatic
+    // `zoom()`, pinch, engine-native Ctrl+=/- — and is the ONLY observable
+    // of the webview's actual zoom level: ArkWeb exposes no zoom getter,
+    // and `zoom()` applies a deterministic multiplicative factor whose
+    // landing level depends on the current scale (see
+    // [`InnerWebView::zoom`]). Logged at debug level — no wry public API
+    // surfaces webview zoom changes (tao's `ScaleFactorChanged` is display
+    // DPI, a different axis).
+    //
+    // Review #13 (gated registration): this registration used to be
+    // unconditional, which cost every webview one bridge round trip per
+    // pinch/zoom event for a single debug log line (only visible with
+    // `hilog -b D`). Its sole product is the create snapshot's scale-change
+    // flag — it participates in no wry state — so release builds no longer
+    // register: their create request carries no scale-change subscription and
+    // the ArkTS side forwards nothing (the same symmetric
+    // registered-flag-gates-traffic shape the fullscreen handler uses), zero
+    // bridge traffic. Debug builds keep the diagnostic AND keep the bridge's
+    // "scale-change" event routing under live traffic: the ArkTS side only
+    // forwards events a Rust consumer registered for, so the (fixed) routing
+    // in plugin-webview stays exercised where the log is actually readable.
+    #[cfg(debug_assertions)]
+    {
+      callbacks_builder = callbacks_builder.on_scale_change(|event| {
+        log::debug!(
+          "[wry] webview zoom scale: {} -> {}",
+          event.old_scale,
+          event.new_scale
+        );
+      });
+    }
+
+    // Element-fullscreen handler (gated by registration): the page requested
+    // `requestFullscreen()` (ArkWeb `onFullScreenEnter`/`onFullScreenExit`).
+    // Forwarded as entering=true/false so the embedding runtime can drive
+    // window fullscreen (Windows `ContainsFullScreenElementChanged` parity).
+    if let Some(fullscreen_changed_handler) = fullscreen_changed_handler {
+      let handler = Arc::new(SendSyncBox(fullscreen_changed_handler));
+      callbacks_builder = callbacks_builder.on_fullscreen_change(fullscreen_forwarder(handler));
+    }
+
     // Download started handler (FnMut, needs Mutex)
+    //
+    // Payload-fidelity notes (ArkTS delivers the assigned path via
+    // `event.start(response.tempPath ?? engineSuggestedPath)`):
+    // * a non-UTF-8 assigned path makes `to_str()` yield `None` — the
+    //   assignment is silently dropped and the engine's suggested path is
+    //   used instead;
+    // * with no suggested path and nothing assigned, `path` is an empty
+    //   `PathBuf`, so `temp_path` is `Some("")` — and an empty string does
+    //   NOT fall through the JS `??` (it only skips `null`/`undefined`), so
+    //   the engine fallback never applies and the engine gets `""`.
     if let Some(download_started_handler) = download_started_handler {
       let handler = Arc::new(Mutex::new(SendSyncBox(download_started_handler)));
       callbacks_builder = callbacks_builder.on_download_start(move |req| {
@@ -1140,6 +1556,16 @@ impl InnerWebView {
       .map(|(k, v)| (k, Arc::new(SendSyncBox(v))))
       .collect();
     let shared_for_intercept = shared_protocols.clone();
+    // Review #21: capture the create-path https-rewrite gate + protocol names
+    // so the runtime navigation methods can apply the same rewrite. Empty
+    // unless `use_https` is on AND protocols are registered — the exact
+    // create-path gate — making the runtime rewrite a no-op in every other
+    // configuration.
+    let https_rewrite_protocols: Vec<String> = if use_https {
+      shared_for_intercept.keys().cloned().collect()
+    } else {
+      Vec::new()
+    };
 
     // #199: pre-fill the URL cache with the (normalized) initial URL so the
     // first IPC invoke that arrives before navigation completes resolves
@@ -1180,6 +1606,13 @@ impl InnerWebView {
       .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?;
 
     // 3. Register IPC handler via WebviewJavascriptProxyBuilder (before create)
+    //
+    // The IPC request URI is served from the page begin/end event cache
+    // (`url_cache`), NOT from the engine's URL at message time (webview2
+    // reads the source URL per message). Consequences: after a same-origin
+    // history rewrite (`pushState`) the URI carries the stale path; and a
+    // webview that has not navigated yet (html-only creation) reports
+    // `about:blank` — the pre-navigation fallback the unit tests keep.
     let id_for_ipc = id.clone();
     let url_cache_ipc = url_cache.clone();
     if let Some(ipc_handler) = ipc_handler {
@@ -1199,9 +1632,11 @@ impl InnerWebView {
           (handler.0)(request);
         })
         .build()
-        .map_err(|e| {
-          Error::OpenHarmonyWebviewError(format!("Failed to register IPC proxy: {}", e))
-        })?;
+        .map_err(|e| Error::OpenHarmonyWebviewError(format!("Failed to register IPC proxy: {}", e)))
+        // Review #2: the callbacks bundle is already registered at this
+        // point and the async create (with its Err-arm rollback) was never
+        // spawned — roll the attempt's entries back before bailing out.
+        .inspect_err(|_| rollback_sync_registrations(&client, &id, "IPC proxy registration"))?;
     }
 
     // 4. Register custom protocols (before create)
@@ -1224,12 +1659,19 @@ impl InnerWebView {
       | WebviewProtocolOptions::FetchEnabled
       | WebviewProtocolOptions::CodeCacheEnabled;
     for protocol in shared_protocols.keys() {
-      WebviewProtocol::register(protocol, protocol_options).map_err(|e| {
-        Error::OpenHarmonyInitError(format!(
-          "Failed to declare custom protocol '{}': {}",
-          protocol, e
-        ))
-      })?;
+      WebviewProtocol::register(protocol, protocol_options)
+        .map_err(|e| {
+          Error::OpenHarmonyInitError(format!(
+            "Failed to declare custom protocol '{}': {}",
+            protocol, e
+          ))
+        })
+        // Review #2: same sync-early-exit shape — the callbacks bundle (and
+        // possibly the IPC proxy) is already registered, the async create was
+        // never spawned.
+        .inspect_err(|_| {
+          rollback_sync_registrations(&client, &id, "custom protocol declaration")
+        })?;
     }
 
     for (protocol, callback) in &shared_protocols {
@@ -1256,7 +1698,12 @@ impl InnerWebView {
         )
         .map_err(|e| {
           Error::OpenHarmonyInitError(format!("Failed to register custom protocol: {}", e))
-        })?;
+        })
+        // Review #2: mid-loop failure — earlier schemes' per-webview bindings
+        // are already installed; roll the attempt's entries back (the bridge
+        // `WebviewProtocol::register` declarations are process-global and
+        // stay, matching the async create-Err arm).
+        .inspect_err(|_| rollback_sync_registrations(&client, &id, "custom protocol binding"))?;
     }
 
     // 5. Build create request
@@ -1313,11 +1760,17 @@ impl InnerWebView {
     //
     // A single concatenated ScriptItem runs all scripts in written order within
     // one execution context, so the dependency chain holds. Joining with `;\n`
-    // prevents ASI/empty-statement hazards between script bodies. This mirrors
-    // Android's `inject_scripts_into_html`, which collapses all init scripts
-    // into one HTML document in order. (OHOS `ScriptItem` carries only `script`
-    // + `scriptRules` — `for_main_frame_only` is already dropped on this path —
-    // so a single blob loses no behavior OHOS currently honors.)
+    // prevents ASI/empty-statement hazards between script bodies. This is
+    // analogous to Android's `inject_scripts_into_html`, which puts all init
+    // scripts into one HTML document in order — but Android inserts one
+    // independent `<script>` element per script, so each parses and executes
+    // on its own. (OHOS `ScriptItem` carries only `script` + `scriptRules` —
+    // `for_main_frame_only` is already dropped on this path.) Unlike
+    // Android's per-script elements, this single blob is ONE parse/execute
+    // unit: a syntax error in any script prevents the whole unit from
+    // running (including the `__TAURI_INTERNALS__` bootstrap), and an
+    // uncaught runtime error aborts the remaining scripts — per-script
+    // error isolation is lost versus Android.
     let merged_scripts: Vec<WebviewInitializationScript> = if initialization_scripts.is_empty() {
       Vec::new()
     } else {
@@ -1353,10 +1806,15 @@ impl InnerWebView {
       .initialization_scripts(merged_scripts)
       .transparent(transparent);
 
-    // Set url or html
-    if let Some(html) = html {
-      create_req = create_req.html(html);
-    } else if let Some(url) = initial_url {
+    // Set url or html. `url` wins when both are provided — the documented
+    // cross-platform contract (`WebViewAttributes::html`: "This will be
+    // ignored if the `url` is provided") and the sibling backends' branch
+    // order (webview2/webkitgtk/wkwebview all test the URL first). Review #32:
+    // OHOS used to prefer `html`, contradicting the contract, and the URL
+    // cache prefill above then reported a URL the webview never loaded through
+    // `url()` and the IPC origin chain. At most one source is ever sent: the
+    // plugin's create guard rejects payloads with both (or neither) set.
+    if let Some(url) = initial_url {
       let url = if use_https && !shared_for_intercept.is_empty() {
         let rewritten = rewrite_https_url_if_matching(&url, &shared_for_intercept);
         log::info!(
@@ -1374,6 +1832,8 @@ impl InnerWebView {
       if let Some(headers) = initial_headers {
         create_req.headers = Some(headers_to_btree(&headers));
       }
+    } else if let Some(html) = html {
+      create_req = create_req.html(html);
     }
 
     // Field assignments (no builder methods for these)
@@ -1586,10 +2046,12 @@ impl InnerWebView {
       page_loaded,
       url_cache,
       bounds_cache: Mutex::new(bounds_cache_seed),
+      zoom_model: Mutex::new(1.0),
       #[cfg(any(debug_assertions, feature = "devtools"))]
       devtools_open,
       incognito,
       disposed: AtomicBool::new(false),
+      https_rewrite_protocols,
     })
   }
 
@@ -1605,6 +2067,7 @@ impl InnerWebView {
       &self.handle,
       &self.creation_error,
       &self.runtime,
+      &self.disposed,
       op,
     )
   }
@@ -1612,6 +2075,31 @@ impl InnerWebView {
   /// Get the handle if ready, or None if create is still pending.
   fn try_handle(&self) -> Option<WebviewHandle> {
     self.handle.get().cloned()
+  }
+
+  /// Review #21: the runtime-navigation twin of the create-path https
+  /// rewrite (`new_inner` step 5). When this webview was built with
+  /// `use_https` and custom protocols, a `<protocol>://` navigation is
+  /// rewritten to its `https://<protocol>.localhost/...` form so the runtime
+  /// navigation lands on the SAME origin the initial (rewritten) load used.
+  /// Without this, `use_https` apps run their initial load on the rewritten
+  /// https origin while every runtime `load_url` (e.g. tauri's Navigate,
+  /// which hands over the native `tauri://localhost` form) lands on the raw
+  /// scheme origin — a two-origin split (localStorage / secure context).
+  fn rewrite_runtime_url(&self, url: &str) -> String {
+    if self.https_rewrite_protocols.is_empty() {
+      return url.to_string();
+    }
+    let rewritten = rewrite_https_url_for_protocols(url, &self.https_rewrite_protocols);
+    if rewritten != url {
+      log::info!(
+        "[wry https-intercept] runtime URL rewrite: {} → {} (protocols={:?})",
+        url,
+        rewritten,
+        self.https_rewrite_protocols
+      );
+    }
+    rewritten
   }
 
   // ─── Public API methods ─────────────────────────────────────────────────────
@@ -1760,6 +2248,7 @@ impl InnerWebView {
         &self.handle,
         &self.creation_error,
         &self.runtime,
+        &self.disposed,
         &self.devtools_open,
       ),
     }
@@ -1793,8 +2282,69 @@ impl InnerWebView {
 
   // Pattern A: fire-and-forget
   pub fn zoom(&self, scale_factor: f64) -> Result<()> {
-    self.dispatch_or_queue(PendingOp::Zoom(scale_factor))?;
-    Ok(())
+    // Absolute-to-relative conversion (review W29-1, restoring the
+    // 2026-11-12 tracked-model design the 2026-11-13 redesign dropped):
+    // ArkWeb's `WebviewController.zoom()` is MULTIPLICATIVE — the 2026-11-25
+    // device measurement settled this (×1 is an identity; 0.5 after a 2.0
+    // zoom lands at 1.0; it supersedes the 11-13 "nondeterminism" read,
+    // whose "reset" and "silent no-op" observations were the ×0.5 and ×1
+    // cases of plain multiplication) — while wry's contract, and every
+    // other backend (webview2 `SetZoomFactor`, wkwebview `setPageZoom`,
+    // gtk `set_zoom_level`), is an ABSOLUTE target. Sending the raw target
+    // made the absolute API relative: after `zoom(2.0)`, `zoom(1.0)` was a
+    // ×1 identity and reset was unreachable.
+    //
+    // The conversion tracks the model cache-on-set (seeded 1.0; ArkWeb has
+    // no zoom getter) and sends factor = target / model. Review W29R-8:
+    // compute, dispatch, and the model write all happen under ONE
+    // `zoom_model` lock (lock order is only zoom_model → pending_ops /
+    // bridge; no code path takes them in reverse), so concurrent `zoom()`
+    // calls serialize — each call's factor is computed against the model
+    // as of its own serialized turn, in-order replay preserves the
+    // product, and the factors telescope, so even a post-ready
+    // arrival-order flip (independent spawned tasks) lands on the same
+    // final level. A dispatch Err (queue full / dead pump / failed
+    // create) NEVER writes the model: the op never entered the queue, so
+    // the zoom will not happen and the baseline stays put. The earlier
+    // advance-then-rollback form had a rollback interleave: two
+    // concurrent calls (A ok, B ok, then A's dispatch failing and rolling
+    // the model back) could clobber B's write and leave every later
+    // absolute zoom computing against a wrong baseline. An ASYNC
+    // `set_zoom` failure (the warn arm in `PendingOp::execute`) still
+    // arrives after the model advanced and leaves it optimistic —
+    // disclosed, same stale-baseline class as the native-path drift (see
+    // `zoom_model`).
+    //
+    // Clamping (unchanged from the redesign): a positive finite target is
+    // clamped to ArkWeb's effective result window [1.0, 4.0] (webview2
+    // `SetZoomFactor` parity: clamp instead of reject) and the model only
+    // ever holds clamped values, so the division is well-defined. A
+    // NON-finite factor (NaN / ±inf) and a 0.0 / negative finite factor
+    // are NOT clamped and NOT written to the model: they pass through so
+    // the handle layer rejects NaN / ±inf with its own logged error
+    // (`set_zoom`'s `is_finite` precheck) — 0.0 and negative finite values
+    // are rejected nowhere and reach ArkWeb as target / model (the model
+    // stays unchanged for them, so they are verbatim only while the model
+    // is still the 1.0 seed — e.g. `zoom(2.0)` then `zoom(-3.0)` sends
+    // -1.5; outside the contract). The applied outcome stays
+    // observable-only, in three distinct tiers (review W29R-2): a refused
+    // dispatch (queue full / dead pump / failed create) returns Err to
+    // the caller; an ASYNC `set_zoom` failure logs at warn on every
+    // build (but the model has already advanced — stale baseline, see
+    // the Drift disclosure below); and an op dispatched onto an ALREADY
+    // ready handle whose pump thread is dead is lost silently — Ok was
+    // returned, the spawned task never runs, nothing logs. The
+    // onScaleChange observation itself is debug-builds-only (release
+    // builds register no consumer).
+    // Review W29R-8: compute + dispatch + model write under one lock (see
+    // the method doc above and [`zoom_transition`]): the dispatch closure
+    // runs while the `zoom_model` lock is held, the model write happens
+    // only after a successful dispatch (a refused op never enters the
+    // model), and a concurrent caller cannot observe or clobber an
+    // intermediate state.
+    zoom_transition(&self.zoom_model, scale_factor, &mut |factor| {
+      self.dispatch_or_queue(PendingOp::Zoom { factor })
+    })
   }
 
   pub fn set_background_color(&self, background_color: RGBA) -> Result<()> {
@@ -1806,7 +2356,20 @@ impl InnerWebView {
   // Pattern D: blocking-from-worker (worker threads) / sync bridge (main
   // thread) — cookies
   pub fn cookies(&self) -> Result<Vec<Cookie<'static>>> {
-    let url = self.url_cache.lock().unwrap().clone();
+    // Review #25: read the current URL through the same three-state router
+    // `url()` uses instead of the raw event cache — on the Main thread the
+    // synchronous bridge refresh (`refresh_url_cache_from_bridge`) picks up
+    // SPA pushState navigations the page-begin/end events never observe, so
+    // the cookie read targets the page the user actually sees (identical to
+    // `url()`'s freshness contract). Worker / Uninitialized keep the
+    // cache-only behavior (no bridge touch, matching `url()`'s arms); the
+    // residual staleness window there is the navigation-start → page-begin
+    // gap, same as before.
+    let url = url_with_main_thread_refresh(
+      openharmony_ability::main_thread_status(),
+      &self.id,
+      &self.url_cache,
+    )?;
     if url.is_empty() {
       return Ok(vec![]);
     }
@@ -1818,18 +2381,38 @@ impl InnerWebView {
     let url = match domain {
       Some(d) if !d.is_empty() => format!("https://{}", d.trim_start_matches('.')),
       _ => {
-        let current_url = self.url_cache.lock().unwrap().clone();
+        // Review W29-12: same three-state freshness router as `url()` /
+        // `cookies()` — on the Main thread the sync bridge refresh picks up
+        // SPA pushState navigations the page-begin/end event cache never
+        // observes, so the cookie lands on the URL the user actually sees.
+        // Worker / Uninitialized keep the cache-only behavior (no bridge
+        // touch), the same arms `url()` documents.
+        let current_url = url_with_main_thread_refresh(
+          openharmony_ability::main_thread_status(),
+          &self.id,
+          &self.url_cache,
+        )?;
         if !current_url.is_empty() {
           current_url
         } else {
+          // Review #20: this arm used to return Ok(()) — a false success: the
+          // cookie was never dispatched and the caller could not tell. The
+          // target URL is genuinely undeterminable here (no cookie `Domain`
+          // and no loaded page to inherit one from), so report the failure.
           log::warn!(
             "[wry] set_cookie: cannot determine target URL (no domain and no current URL)"
           );
-          return Ok(());
+          return Err(Error::OpenHarmonyWebviewError(
+            "set_cookie: cannot determine target URL (no cookie Domain and no current page URL)"
+              .into(),
+          ));
         }
       }
     };
-    let value = format_set_cookie_value(cookie);
+    // Review #33: the serialization validates each field (see
+    // `format_set_cookie_value`) — an injectable value fails HERE, before
+    // anything is dispatched.
+    let value = format_set_cookie_value(cookie)?;
     self.dispatch_or_queue(PendingOp::SetCookie(url, value))?;
     Ok(())
   }
@@ -1872,14 +2455,27 @@ impl InnerWebView {
       MainThreadStatus::Worker => {
         let handle = match self.try_handle() {
           Some(h) => h,
-          None => return Ok(vec![]),
+          // Review #26: create not completed -- this used to be a silent empty
+          // result, the same false "no cookies" answer the async bridge failure
+          // below used to give. All three thread paths now agree: a fetch that
+          // did not happen is an Err, never an empty Ok (the caller can then
+          // distinguish "no cookies for this URL" from "could not read").
+          None => {
+            return Err(Error::OpenHarmonyWebviewError(
+              "cookies_for_url: webview handle not ready (create has not completed)".into(),
+            ));
+          }
         };
         let url = url.to_string();
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = mpsc::channel();
         self.runtime.spawn(async move {
-          let result = handle.cookies_with_url(url).await;
-          let _ = tx.send(result.unwrap_or_default());
+          let _ = tx.send(handle.cookies_with_url(url).await);
         });
+        // Review #26: the fetch Result travels through the channel so the
+        // worker arm propagates the bridge error like the Main / Uninitialized
+        // / timeout paths do (this arm used to swallow Err into
+        // `unwrap_or_default()`, i.e. `Ok(vec![])` -- the only error-swallowing
+        // path of the API).
         let cookie_str = rx
           // Safe to block here: the Worker classification above guarantees we
           // are on a worker thread, so the TSFN callback (which runs on the
@@ -1887,7 +2483,8 @@ impl InnerWebView {
           // "blocking-from-worker" pattern; the forbidden variant is blocking
           // the MAIN thread.
           .recv_timeout(std::time::Duration::from_secs(3))
-          .map_err(|_| Error::OpenHarmonyWebviewError("cookies_for_url timed out".into()))?;
+          .map_err(|_| Error::OpenHarmonyWebviewError("cookies_for_url timed out".into()))?
+          .map_err(|e| Error::OpenHarmonyWebviewError(format!("cookies_for_url: {e}")))?;
         Ok(parse_cookie_string(&cookie_str))
       }
       // The render entry has not run yet, so we cannot prove which thread we
@@ -1910,13 +2507,19 @@ impl InnerWebView {
   }
 
   pub fn load_url(&self, url: &str) -> Result<()> {
-    self.dispatch_or_queue(PendingOp::LoadUrl(url.to_string()))?;
+    // Review #21: same https rewrite as the create path (see
+    // [`Self::rewrite_runtime_url`]).
+    let url = self.rewrite_runtime_url(url);
+    self.dispatch_or_queue(PendingOp::LoadUrl(url))?;
     Ok(())
   }
 
   pub fn load_url_with_headers(&self, url: &str, headers: http::HeaderMap) -> Result<()> {
     let header_map = headers_to_btree(&headers);
-    self.dispatch_or_queue(PendingOp::LoadUrlWithHeaders(url.to_string(), header_map))?;
+    // Review #21: same https rewrite as `load_url` — this is the same
+    // navigation family and would otherwise split origins identically.
+    let url = self.rewrite_runtime_url(url);
+    self.dispatch_or_queue(PendingOp::LoadUrlWithHeaders(url, header_map))?;
     Ok(())
   }
 
@@ -1984,7 +2587,7 @@ impl InnerWebView {
   ///
   /// The value is cache-only: written at creation (builder bounds) and on
   /// every `set_bounds` (except the dead-pump branch of `set_bounds`, which
-  /// warns and leaves the cache unchanged). `wry` itself never refreshes it
+  /// returns Err and leaves the cache unchanged). `wry` itself never refreshes it
   /// on window resizes -- freshness depends entirely on the embedding
   /// runtime re-issuing `set_bounds`, which tauri-runtime-wry does on window
   /// resize only through its autoresize flow (that re-issued call writes
@@ -2045,6 +2648,7 @@ impl InnerWebView {
       &self.handle,
       &self.creation_error,
       &self.runtime,
+      &self.disposed,
       &self.bounds_cache,
       bounds,
     )
@@ -2061,8 +2665,18 @@ impl InnerWebView {
   }
 
   pub fn focus_parent(&self) -> Result<()> {
-    // OHOS has no separate parent window for the webview
-    self.dispatch_or_queue(PendingOp::Focus)?;
+    // Review #1 (semantic inversion): this used to dispatch the SAME
+    // `PendingOp::Focus` op as [`Self::focus`]. The sibling backends move
+    // focus AWAY from the webview here (webview2 `SetFocus(Some(parent))`,
+    // gtk `window.focus`), so a caller invoking this to take the keyboard
+    // back was instead handing focus TO the webview. The OHOS bridge has no
+    // reverse op -- the only focus action is `requestFocus` on the webview
+    // controller; there is no blur and no parent-window focus -- so the only
+    // correct implementation is a documented no-op (same shape as Android's
+    // unimplemented `focus_parent` and this backend's `delete_cookie`):
+    // doing nothing leaves focus where it is instead of inverting the
+    // caller's intent.
+    log::warn!("[wry] focus_parent is a no-op on OHOS: the bridge exposes no blur/parent-focus op");
     Ok(())
   }
 
@@ -2084,9 +2698,37 @@ impl InnerWebView {
   /// never dispatched at all - no bridge request is issued and nothing waits
   /// on one - so there is no pending call to time out and no hang to bound.
   /// No unbounded hang on either side.
+  ///
+  /// Review #14 (registry cleanup): the Rust-side registry entries are
+  /// dropped here too, not only the ArkTS component. Sibling backends own
+  /// their handler closures inside the `WebView` struct, so dropping the
+  /// struct drops them; on OHOS the bundle (including the fullscreen handler
+  /// closures and their captures) lives in plugin-webview's PROCESS-GLOBAL
+  /// `CALLBACKS` registry keyed by webview id, so it must be removed
+  /// explicitly or it stays resident until process end. The
+  /// create-failure path already had this cleanup
+  /// ([`WebviewClient::rollback_registrations`], review #2); dispose reuses
+  /// the same entry point — it drops exactly the per-webview dead weight
+  /// (callbacks bundle, queued js-proxy declarations, per-webview scheme
+  /// declarations) while leaving the process-global scheme set untouched.
+  /// Semantics notes: (a) the cleanup runs while the ArkTS `Remove` teardown
+  /// is in flight — an event arriving in that window finds no bundle and is
+  /// dropped, the same fail-silent shape as the event side's
+  /// `controller::is_current` rejection; (b) idempotent — a create that
+  /// already failed rolled the same entries back, a second pass removes
+  /// nothing; (c) the shared entry point's log line says "for failed create"
+  /// — that text is the ability side's create-rollback wording, reused here
+  /// for the dispose case.
   pub fn dispose_child(&self) {
     if dispose_once(&self.disposed) {
       let _ = self.dispatch_or_queue(PendingOp::Remove);
+      if let Err(e) = self.client.rollback_registrations(&self.id) {
+        log::warn!(
+          "[wry] dispose_child: dropping the registry entries for '{}' failed: {}",
+          self.id,
+          e
+        );
+      }
     }
   }
 
@@ -2389,18 +3031,29 @@ fn custom_protocols_use_https(protocols: &HashMap<String, SharedProtocolHandler>
 }
 
 /// Rewrite `<protocol>://localhost/<path>` to `https://<protocol>.localhost/<path>`
-/// when the URL's scheme matches one of `custom_protocols`' keys.
-fn rewrite_https_url_if_matching(
+/// when the URL's scheme matches one of `protocols`. Review #21: shared by
+/// the create-time rewrite and the runtime `load_url` / `load_url_with_headers`
+/// rewrite, so both navigation entry points land on the same origin.
+fn rewrite_https_url_for_protocols<'a>(
   url: &str,
-  custom_protocols: &HashMap<String, SharedProtocolHandler>,
+  protocols: impl IntoIterator<Item = &'a String>,
 ) -> String {
-  for protocol in custom_protocols.keys() {
+  for protocol in protocols {
     let original_prefix = format!("{}://", protocol);
     if url.starts_with(&original_prefix) {
       return custom_protocol_workaround::apply_uri_work_around(url, "https", protocol);
     }
   }
   url.to_string()
+}
+
+/// Rewrite `<protocol>://localhost/<path>` to `https://<protocol>.localhost/<path>`
+/// when the URL's scheme matches one of `custom_protocols`' keys.
+fn rewrite_https_url_if_matching(
+  url: &str,
+  custom_protocols: &HashMap<String, SharedProtocolHandler>,
+) -> String {
+  rewrite_https_url_for_protocols(url, custom_protocols.keys())
 }
 
 /// Formats an RGBA color as the ArkWeb `#AARRGGBB` string (alpha first).
@@ -2413,11 +3066,37 @@ fn rgba_to_argb_hex(color: RGBA) -> String {
 
 /// Converts an `http::HeaderMap` into the bridge's `BTreeMap<String, String>`
 /// form (header names as strings; non-UTF-8 values become empty).
+/// Builds the request-header map the bridge wire carries (a
+/// name → single-string-value map on the ArkTS side).
+///
+/// Review #27 (duplicate names): `HeaderMap::iter()` yields one entry PER
+/// VALUE, and the former `collect::<BTreeMap<_, _>>()` structurally kept only
+/// the LAST value for a repeated name — earlier values silently vanished
+/// (repeated `Set-Cookie`-style names and duplicated custom headers). The
+/// wire shape has no per-value line form (webview2's one-line-per-value
+/// rendering is not representable in a map), so duplicate values are
+/// COMMA-JOINed into `", "`-separated order-preserving list form — the
+/// RFC 9110 field-value combination for list-based header fields — instead of
+/// last-value-wins. Callers sending non-list headers with the same name twice
+/// should not expect engine-side re-splitting; that residual is a wire-shape
+/// limit, disclosed rather than fixable without a cross-repo wire change.
+/// Non-UTF-8 values still degrade to the empty string (pre-existing
+/// disclosed behavior).
 fn headers_to_btree(headers: &http::HeaderMap) -> std::collections::BTreeMap<String, String> {
-  headers
-    .iter()
-    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-    .collect()
+  // The explicit value type is load-bearing: `and_modify`'s closure parameter
+  // type must be fixed before `or_insert_with` resolves the entry's value.
+  let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+  for (k, v) in headers.iter() {
+    let value = v.to_str().unwrap_or("");
+    map
+      .entry(k.as_str().to_string())
+      .and_modify(|existing| {
+        existing.push_str(", ");
+        existing.push_str(value);
+      })
+      .or_insert_with(|| value.to_string());
+  }
+  map
 }
 
 /// Formats an `OffsetDateTime` as an RFC 6265 section 5.1.1 IMF-fixdate string in
@@ -2442,13 +3121,92 @@ fn format_imf_fixdate(dt: cookie::time::OffsetDateTime) -> String {
   )
 }
 
+/// R4 review #33: the characters that break the Set-Cookie wire syntax —
+/// CTLs and the `;` attribute separator. A `"; "` inside a field lets the
+/// remainder be re-parsed as attribute syntax (`; Domain=`/`; Secure`
+/// injection); CTLs are the classic smuggle class. Every other character
+/// (space/comma/non-ASCII) passes through unchanged, preserving the pre-fix
+/// behavior for those values.
+fn has_cookie_syntax_breakers(s: &str) -> bool {
+  s.bytes().any(|b| b < 0x20 || b == 0x7F || b == b';')
+}
+
+/// R4 review #33: RFC 6265 section 4.1.1 `token` (via RFC 2616 `tchar`) — the
+/// allowed characters for a cookie-name. A name outside this set cannot even
+/// form a well-formed `name=value` pair on the wire.
+fn is_rfc6265_cookie_name(name: &str) -> bool {
+  !name.is_empty()
+    && name.bytes().all(|b| {
+      b.is_ascii_alphanumeric()
+        || matches!(
+          b,
+          b'!'
+            | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+        )
+    })
+}
+
 /// Format a `cookie::Cookie` as a Set-Cookie value string (RFC 6265).
-fn format_set_cookie_value(cookie: &Cookie<'_>) -> String {
-  let mut value = format!("{}={}", cookie.name(), cookie.value());
+///
+/// R4 review #33: the OHOS bridge carries the cookie as a single string
+/// (`configCookieSync(url, value, incognito)`), so this serialization is part
+/// of the trust boundary — unlike the sibling backends, which hand the engine
+/// a structured cookie object parsed field-by-field. An unescaped `"; "` in
+/// the value terminates the pair there and lets the rest be re-parsed as
+/// attribute syntax. Instead of escaping (which would silently change the
+/// value the page sees), every free-form field is validated against the
+/// syntax it is serialized into and a cookie that cannot be serialized safely
+/// is REFUSED with an `Err` — the engine-side rejection the sibling backends
+/// get for free. Validation policy:
+/// - `name` must be an RFC 6265 `token` (it is the pair's structure itself);
+/// - `value`/`Domain`/`Path` must not contain `;` or CTLs;
+/// - the remaining attributes (`Expires`/`Max-Age`/`SameSite`/flags) are
+///   generated from typed sources and cannot carry attacker syntax.
+fn format_set_cookie_value(cookie: &Cookie<'_>) -> Result<String> {
+  let name = cookie.name();
+  if !is_rfc6265_cookie_name(name) {
+    return Err(Error::OpenHarmonyWebviewError(format!(
+      "set_cookie: refusing cookie with invalid name {:?} (must be a non-empty RFC 6265 token)",
+      name
+    )));
+  }
+  let value = cookie.value();
+  if has_cookie_syntax_breakers(value) {
+    return Err(Error::OpenHarmonyWebviewError(format!(
+      "set_cookie: refusing cookie '{}': value contains ';' or a control character, which would be re-parsed as Set-Cookie attribute syntax",
+      name
+    )));
+  }
+  let mut value = format!("{}={}", name, value);
   if let Some(d) = cookie.domain() {
+    if has_cookie_syntax_breakers(d) {
+      return Err(Error::OpenHarmonyWebviewError(format!(
+        "set_cookie: refusing cookie '{}': Domain contains ';' or a control character",
+        name
+      )));
+    }
     value.push_str(&format!("; Domain={}", d));
   }
   if let Some(p) = cookie.path() {
+    if has_cookie_syntax_breakers(p) {
+      return Err(Error::OpenHarmonyWebviewError(format!(
+        "set_cookie: refusing cookie '{}': Path contains ';' or a control character",
+        name
+      )));
+    }
     value.push_str(&format!("; Path={}", p));
   }
   // Persistence attributes (#190(1)): emit Expires (IMF-fixdate) and Max-Age so
@@ -2470,7 +3228,7 @@ fn format_set_cookie_value(cookie: &Cookie<'_>) -> String {
   if let Some(same_site) = cookie.same_site() {
     value.push_str(&format!("; SameSite={}", same_site));
   }
-  value
+  Ok(value)
 }
 
 /// Resolves the eval-callback payload for an evaluation outcome (#194).
@@ -2487,7 +3245,10 @@ fn eval_callback_payload<E>(result: &std::result::Result<Option<String>, E>) -> 
 
 /// Resolves the initial value of the URL cache for a created webview (#199):
 /// the normalized initial URL (same https-rewrite the create request applies)
-/// or an empty string when the webview is created from HTML with no URL.
+/// or an empty string when the webview is created from HTML with no URL. The
+/// create request prefers `url` over `html` (review #32), so a URL-seeded
+/// cache always describes the document the webview actually loads; the empty
+/// prefill only happens on the html-only shape.
 fn url_cache_prefill(
   initial_url: Option<&str>,
   use_https: bool,
@@ -2550,7 +3311,7 @@ mod tests {
       .http_only(true)
       .same_site(SameSite::Lax)
       .build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(v.starts_with("token=abc"));
     assert!(v.contains("; Domain=example.com"));
     assert!(v.contains("; Path=/"));
@@ -2562,7 +3323,67 @@ mod tests {
   #[test]
   fn format_set_cookie_value_minimal() {
     let cookie = Cookie::build(("k", "v")).build();
-    assert_eq!(format_set_cookie_value(&cookie), "k=v");
+    assert_eq!(format_set_cookie_value(&cookie).unwrap(), "k=v");
+  }
+
+  // Review #33: the Set-Cookie string is the trust boundary on OHOS (the
+  // bridge delivers it verbatim to ArkTS `configCookieSync`), so values that
+  // carry attribute syntax must be REFUSED, not serialized.
+
+  /// UT for review #33: a value smuggling Set-Cookie attribute syntax
+  /// (`; Domain=`/`; Secure`) is refused — the pre-fix formatter would have
+  /// emitted `k=v; Domain=evil.com; Secure`, re-parsed by the engine as
+  /// attributes.
+  /// # Brief: build a cookie whose value contains `; Domain=evil.com; Secure`
+  /// and assert the formatter errors instead of returning an injectable string.
+  #[test]
+  fn ut_format_set_cookie_value_refuses_attribute_injection() {
+    let cookie = Cookie::build(("k", "v; Domain=evil.com; Secure")).build();
+    assert!(format_set_cookie_value(&cookie).is_err());
+  }
+
+  /// UT for review #33: a value carrying control characters (header/CTL
+  /// smuggle class) is refused.
+  /// # Brief: build a cookie whose value contains CRLF and assert an Err.
+  #[test]
+  fn ut_format_set_cookie_value_refuses_control_characters() {
+    let cookie = Cookie::build(("k", "v\r\nX-Injected: 1")).build();
+    assert!(format_set_cookie_value(&cookie).is_err());
+  }
+
+  /// UT for review #33: a non-token name cannot form a well-formed
+  /// `name=value` pair and is refused (empty name too).
+  /// # Brief: names with a space, with `=`, and the empty name all error.
+  #[test]
+  fn ut_format_set_cookie_value_refuses_invalid_name() {
+    let cookie = Cookie::build(("bad name", "v")).build();
+    assert!(format_set_cookie_value(&cookie).is_err());
+    let cookie = Cookie::build(("a=b", "v")).build();
+    assert!(format_set_cookie_value(&cookie).is_err());
+    let cookie = Cookie::build(("", "v")).build();
+    assert!(format_set_cookie_value(&cookie).is_err());
+  }
+
+  /// UT for review #33: a `;` inside the Domain attribute is refused —
+  /// cookie 0.18.2 stores domains verbatim (`set_domain` has no validation),
+  /// so `Domain=example.com; Path=/admin` would have been emitted verbatim.
+  /// # Brief: build a cookie whose domain carries a `;`-suffix and assert Err.
+  #[test]
+  fn ut_format_set_cookie_value_refuses_injected_domain() {
+    let cookie = Cookie::build(("k", "v"))
+      .domain("example.com; Path=/admin")
+      .build();
+    assert!(format_set_cookie_value(&cookie).is_err());
+  }
+
+  /// UT for review #33: the refusal policy is minimal — space/comma/colon and
+  /// non-ASCII values are NOT cookie-octets but do not carry attribute
+  /// syntax, so they keep flowing unchanged (no regression for pre-fix apps).
+  /// # Brief: assert a mixed benign value round-trips verbatim.
+  #[test]
+  fn ut_format_set_cookie_value_allows_space_comma_and_non_ascii_values() {
+    let cookie = Cookie::build(("k", "a b,c:dé")).build();
+    assert_eq!(format_set_cookie_value(&cookie).unwrap(), "k=a b,c:dé");
   }
 
   // #190(1): persistence attributes survive the Set-Cookie formatting so a
@@ -2579,7 +3400,7 @@ mod tests {
       cookie::time::Time::MIDNIGHT,
     );
     let cookie = Cookie::build(("token", "abc")).expires(dt).build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(
       v.contains("; Expires=Thu, 01 Jan 2026 00:00:00 GMT"),
       "IMF-fixdate Expires missing or malformed: {v}"
@@ -2593,7 +3414,7 @@ mod tests {
     let cookie = Cookie::build(("k", "v"))
       .max_age(cookie::time::Duration::seconds(3600))
       .build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(v.contains("; Max-Age=3600"), "Max-Age missing: {v}");
     // Expiration came only from max_age -- no `Expires` must be invented.
     assert!(!v.contains("Expires="), "unexpected Expires: {v}");
@@ -2604,7 +3425,7 @@ mod tests {
   #[test]
   fn ut_format_set_cookie_value_session_omits_both_attributes() {
     let cookie = Cookie::build(("k", "v")).build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(
       !v.contains("Expires="),
       "session cookie gained Expires: {v}"
@@ -2628,7 +3449,7 @@ mod tests {
       .expires(dt)
       .max_age(cookie::time::Duration::seconds(60))
       .build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(
       v.contains("; Expires=Thu, 01 Jan 2026 00:00:00 GMT"),
       "Expires missing: {v}"
@@ -2868,7 +3689,7 @@ mod tests {
   #[test]
   fn format_set_cookie_value_with_path_only() {
     let cookie = Cookie::build(("session", "xyz")).path("/app").build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(v.starts_with("session=xyz"));
     assert!(v.contains("; Path=/app"));
     assert!(!v.contains("; Secure"));
@@ -2880,7 +3701,7 @@ mod tests {
     let cookie = Cookie::build(("token", "abc"))
       .same_site(SameSite::Strict)
       .build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(v.contains("; SameSite=Strict"));
   }
 
@@ -2889,7 +3710,7 @@ mod tests {
     let cookie = Cookie::build(("token", "abc"))
       .same_site(SameSite::None)
       .build();
-    let v = format_set_cookie_value(&cookie);
+    let v = format_set_cookie_value(&cookie).unwrap();
     assert!(v.contains("; SameSite=None"));
   }
 
@@ -3259,6 +4080,9 @@ mod tests {
     let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Review #16: the disposal fence travels with the real signature; this UT
+    // keeps it clear (not disposed) -- the fence behavior has its own UT.
+    let disposed = AtomicBool::new(false);
     let runtime = BridgeExecutor::new();
 
     // Pre-handshake: both ops land in the production queue, order preserved.
@@ -3269,6 +4093,7 @@ mod tests {
       &handle,
       &creation_error,
       &runtime,
+      &disposed,
       PendingOp::SetDevtools(Arc::new(AtomicBool::new(false))),
     )
     .expect("pre-handshake op must queue");
@@ -3277,6 +4102,7 @@ mod tests {
       &handle,
       &creation_error,
       &runtime,
+      &disposed,
       PendingOp::Reload,
     )
     .expect("pre-handshake op must queue");
@@ -3298,6 +4124,7 @@ mod tests {
         &handle,
         &creation_error,
         &runtime,
+        &disposed,
         PendingOp::Reload
       )
       .is_err(),
@@ -3377,6 +4204,7 @@ mod tests {
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let runtime = BridgeExecutor::new();
+    let disposed = AtomicBool::new(false);
 
     // open_devtools' first step flips the intent; then the None arm hits the
     // dead queue (create already failed -- the m4 state dispatch rejects).
@@ -3385,7 +4213,14 @@ mod tests {
     assert!(devtools_open_intent(), "first open must flip the intent");
     *creation_error.lock().unwrap() = Some("injected create failure".to_string());
     let dead_queue_flag = Arc::new(AtomicBool::new(false));
-    queue_pre_handshake_open(&queue, &handle, &creation_error, &runtime, &dead_queue_flag);
+    queue_pre_handshake_open(
+      &queue,
+      &handle,
+      &creation_error,
+      &runtime,
+      &disposed,
+      &dead_queue_flag,
+    );
 
     assert!(
       !DEVTOOLS_ENABLED.load(Ordering::SeqCst),
@@ -3412,6 +4247,7 @@ mod tests {
       &handle,
       &creation_error,
       &runtime,
+      &disposed,
       &healthy_queue_flag,
     );
     {
@@ -3560,6 +4396,7 @@ mod tests {
     let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let disposed = AtomicBool::new(false);
 
     assert!(
       dispatch_or_queue_op(
@@ -3567,6 +4404,7 @@ mod tests {
         &handle,
         &creation_error,
         &runtime,
+        &disposed,
         PendingOp::Reload
       )
       .is_err(),
@@ -3582,7 +4420,14 @@ mod tests {
     // queue attempt carries the webview's open-state flag (scratch here).
     assert!(devtools_open_intent(), "the open flips the intent first");
     let dead_pump_flag = Arc::new(AtomicBool::new(false));
-    queue_pre_handshake_open(&queue, &handle, &creation_error, &runtime, &dead_pump_flag);
+    queue_pre_handshake_open(
+      &queue,
+      &handle,
+      &creation_error,
+      &runtime,
+      &disposed,
+      &dead_pump_flag,
+    );
     assert!(
       !DEVTOOLS_ENABLED.load(Ordering::SeqCst),
       "the dead-pump queue arm must release the open intent"
@@ -3726,6 +4571,7 @@ mod tests {
     let pending_ops: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
     let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
     let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let disposed = AtomicBool::new(false);
     let runtime = BridgeExecutor::new();
     let bounds_cache = Mutex::new(Rect {
       position: dpi::LogicalPosition::new(10.0, 20.0).into(),
@@ -3737,6 +4583,7 @@ mod tests {
       &handle,
       &creation_error,
       &runtime,
+      &disposed,
       &bounds_cache,
       Rect {
         position: dpi::LogicalPosition::new(i32::MIN as f64, 30.0).into(),
@@ -3757,6 +4604,66 @@ mod tests {
       pending_ops.lock().unwrap().len(),
       1,
       "the live-pump path queues the op for replay"
+    );
+  }
+
+  /// tauri#256 review: the set_bounds public path under a DEAD pump returns
+  /// Err and leaves the bounds cache untouched - an Ok here would promise
+  /// "the cache reflects this request" while the request can never be
+  /// applied (the pin/shrink class of issue #256).
+  ///
+  /// Coverage boundary (disclosed): with the handle slot empty this UT drives
+  /// the pre-handshake F2 refusal arm (`dispatch_or_queue_op` rejects the
+  /// enqueue because its replay is polled by the dead thread), and the Err
+  /// propagation through `set_bounds_with_cache` - deleting the `?` after the
+  /// dispatch would merge the refused bounds into the cache and turn this UT
+  /// red. The handle-ready + dead-pump tail (dispatch accepted the spawn, the
+  /// later `pump_thread_alive` probe then errors) needs a live NAPI
+  /// `WebviewHandle` and a terminated shared pump thread, neither of which a
+  /// UT can fabricate (same boundary as Gate F9) - disclosed only.
+  /// # Brief: 1) build the simulated-dead-pump executor 2) run the real
+  /// set_bounds body 3) assert Err 4) assert the cache and queue are
+  /// unchanged/empty.
+  #[test]
+  fn ut_set_bounds_public_path_dead_pump_errors_and_keeps_cache() {
+    let pending_ops: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
+    let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let disposed = AtomicBool::new(false);
+    let runtime = dead_pump_executor_for_ut();
+    let bounds_cache = Mutex::new(Rect {
+      position: dpi::LogicalPosition::new(10.0, 20.0).into(),
+      size: dpi::LogicalSize::new(100.0, 50.0).into(),
+    });
+
+    let result = set_bounds_with_cache(
+      &pending_ops,
+      &handle,
+      &creation_error,
+      &runtime,
+      &disposed,
+      &bounds_cache,
+      Rect {
+        position: dpi::LogicalPosition::new(1.0, 2.0).into(),
+        size: dpi::LogicalSize::new(3.0, 4.0).into(),
+      },
+    );
+
+    assert!(
+      result.is_err(),
+      "a dead pump must fail set_bounds instead of returning Ok for a request that can never be applied"
+    );
+    // bounds() read-back shape: `Ok(*bounds_cache.lock().unwrap())`.
+    let cached = *bounds_cache.lock().unwrap();
+    let (x, y) = position_components(cached.position);
+    let (w, h) = size_components(cached.size);
+    assert_eq!(x, 10.0, "a refused set_bounds must not touch the cached x");
+    assert_eq!(y, 20.0, "a refused set_bounds must not touch the cached y");
+    assert_eq!(w, 100.0, "a refused set_bounds must not touch the cached w");
+    assert_eq!(h, 50.0, "a refused set_bounds must not touch the cached h");
+    assert!(
+      pending_ops.lock().unwrap().is_empty(),
+      "a refused set_bounds must not queue anything"
     );
   }
 
@@ -3943,6 +4850,425 @@ mod tests {
     assert!(
       !lines.iter().any(|l| l.contains("bad name")),
       "invalid header name leaked: {lines:?}"
+    );
+  }
+
+  // ─── Review #18: zoom clamp + fullscreen chain UTs ─────────────────────────
+
+  /// UT for review #18: the clamp is a pure formula — an in-range factor
+  /// passes through, factors outside [1.0, 4.0] clamp to the boundaries, and
+  /// the passthrough class (0.0 / negative finite / NaN / ±inf) is NOT
+  /// clamped (the CLAMP itself returns 0.0 and negatives unchanged — no
+  /// layer rejects them; what reaches `WebviewController.zoom` on the wire
+  /// is `target / model`, verbatim for this class only while the model is
+  /// the 1.0 seed — see the `zoom` entry comment; NaN / ±inf are left for
+  /// the handle layer's `is_finite` precheck instead of being silently
+  /// mapped onto 1.0).
+  /// # Brief: assert the six input classes against the exact expected values.
+  #[test]
+  fn ut_clamp_zoom_target_in_range_and_boundaries() {
+    // In range: passthrough (no drift).
+    assert_eq!(clamp_zoom_target(2.0), 2.0);
+    assert_eq!(clamp_zoom_target(1.0), 1.0);
+    assert_eq!(clamp_zoom_target(4.0), 4.0);
+    // Out of range, finite: clamped into the window.
+    assert_eq!(clamp_zoom_target(0.5), 1.0);
+    assert_eq!(clamp_zoom_target(10.0), 4.0);
+    // Just outside the boundaries.
+    assert_eq!(clamp_zoom_target(1.0 - 1e-12), 1.0);
+    assert_eq!(clamp_zoom_target(4.0 + 1e-12), 4.0);
+  }
+
+  /// UT for review #18: the passthrough class keeps its value verbatim —
+  /// clamping garbage onto 1.0 would turn a caller bug into a silent zoom.
+  /// # Brief: 0.0, negative finite, NaN, +inf, -inf all come back unchanged.
+  #[test]
+  fn ut_clamp_zoom_target_passthrough_class_is_not_clamped() {
+    assert_eq!(clamp_zoom_target(0.0), 0.0);
+    assert_eq!(clamp_zoom_target(-3.0), -3.0);
+    assert!(clamp_zoom_target(f64::NAN).is_nan());
+    assert_eq!(clamp_zoom_target(f64::INFINITY), f64::INFINITY);
+    assert_eq!(clamp_zoom_target(f64::NEG_INFINITY), f64::NEG_INFINITY);
+  }
+
+  /// UT for review W29R-8: the transition's core guarantee — a dispatch
+  /// failure NEVER enters the model, and the next call still computes
+  /// against the real baseline (the pre-fix advance-then-rollback form
+  /// could leave a rolled-back/wrong baseline after interleaved calls;
+  /// write-after-success under the one lock removes the window).
+  /// # Brief: fail a zoom(2.0) dispatch, assert model stays 1.0; then a
+  /// successful zoom(2.0) must send factor 2.0 (against 1.0, not against
+  /// an applied-but-never-dispatched 2.0) and leave model 2.0.
+  #[test]
+  fn ut_zoom_transition_dispatch_failure_never_enters_model() {
+    let model = Mutex::new(1.0);
+    let mut refused = |factor: f64| -> Result<()> {
+      assert_eq!(factor, 2.0, "factor must be computed against the 1.0 seed");
+      Err(crate::Error::OpenHarmonyWebviewError(
+        "pre-handshake queue is full (UT)".into(),
+      ))
+    };
+    assert!(zoom_transition(&model, 2.0, &mut refused).is_err());
+    assert_eq!(*model.lock().unwrap(), 1.0, "failure must not enter the model");
+    let mut applied = |factor: f64| -> Result<()> {
+      assert_eq!(
+        factor, 2.0,
+        "next call must compute against the unchanged 1.0 baseline"
+      );
+      Ok(())
+    };
+    zoom_transition(&model, 2.0, &mut applied).unwrap();
+    assert_eq!(*model.lock().unwrap(), 2.0);
+  }
+
+  /// UT for review W29R-8 (telescoping + the 0/negative class): successful
+  /// transitions advance the model, so a later absolute target divides by
+  /// it; the 0.0 / negative finite class forwards `target / model` WITHOUT
+  /// writing the model (review W29R-1's class example: after `zoom(2.0)`,
+  /// `zoom(-3.0)` sends `-1.5`; here, after the model reaches 4.0, input
+  /// `-3.0` sends `-0.75` and the model stays 4.0).
+  /// # Brief: zoom(2.0) then zoom(4.0) sends 2.0 then 2.0 and ends at 4.0;
+  /// then input -3.0 sends -0.75 and the model stays 4.0.
+  #[test]
+  fn ut_zoom_transition_telescopes_and_passthrough_class_skips_model() {
+    let model = Mutex::new(1.0);
+    let mut sent = Vec::new();
+    let mut ok = |factor: f64| -> Result<()> {
+      sent.push(factor);
+      Ok(())
+    };
+    zoom_transition(&model, 2.0, &mut ok).unwrap();
+    zoom_transition(&model, 4.0, &mut ok).unwrap();
+    assert_eq!(sent, vec![2.0, 2.0], "factors telescope to the last target");
+    assert_eq!(*model.lock().unwrap(), 4.0);
+    let mut negative = |factor: f64| -> Result<()> {
+      assert_eq!(factor, -0.75, "negative input forwards target / model");
+      Ok(())
+    };
+    zoom_transition(&model, -3.0, &mut negative).unwrap();
+    assert_eq!(
+      *model.lock().unwrap(),
+      4.0,
+      "the passthrough class must not write the model"
+    );
+  }
+
+  /// UT for review #18: the fullscreen forwarder — the wry-owned hop of the
+  /// element-fullscreen chain — relays `entering` VERBATIM (enter=true,
+  /// exit=false) and adds nothing, so the embedding runtime's window-fullscreen
+  /// drive sees the same boolean the ArkWeb `onFullScreenEnter`/`Exit` events
+  /// carried. The upstream legs (ArkTS events → ability dispatch, guarded by
+  /// `controller::is_current`) are crate-internal to plugin-webview and have
+  /// no in-repo test seam; this UT pins the leg wry owns.
+  /// # Brief: drive the exact closure `new_inner` installs with both events
+  /// and assert the handler received `true` then `false`.
+  #[test]
+  fn ut_fullscreen_forwarder_relays_entering_verbatim() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler: Box<dyn Fn(bool)> = {
+      let seen = Arc::clone(&seen);
+      Box::new(move |entering| seen.lock().unwrap().push(entering))
+    };
+    let forward = fullscreen_forwarder(Arc::new(SendSyncBox(handler)));
+    forward(WebviewFullScreenChangeEvent {
+      id: "ut-w".into(),
+      native_tag: "ut-tag".into(),
+      entering: true,
+    });
+    forward(WebviewFullScreenChangeEvent {
+      id: "ut-w".into(),
+      native_tag: "ut-tag".into(),
+      entering: false,
+    });
+    assert_eq!(
+      *seen.lock().unwrap(),
+      vec![true, false],
+      "the forwarder must relay entering verbatim, in arrival order"
+    );
+  }
+
+  // ─── Review #16 + #17: disposal fence and queue cap on the dispatch chain ──
+
+  /// UT for review #16: with the disposal fence set, ops arriving at
+  /// `dispatch_or_queue_op` are refused with an Err (the op-side counterpart
+  /// of the event side's `is_current` guard — post-dispose dispatches must
+  /// surface synchronously, not ride a torn-down webview), while the
+  /// `Remove` op itself is EXEMPT (it is the disposal teardown signal that
+  /// `dispose_child` dispatches after setting the fence) and still queues.
+  /// # Brief: 1) set the fence on a scratch webview-shaped argument set
+  /// 2) assert a Reload is refused and queues nothing 3) assert a Remove is
+  /// accepted and queued.
+  #[test]
+  fn ut_dispatch_refuses_ops_after_dispose_but_remove_passes() {
+    let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
+    let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let runtime = BridgeExecutor::new();
+    let disposed = AtomicBool::new(true); // fence set by dispose_child/Drop
+
+    assert!(
+      dispatch_or_queue_op(
+        &queue,
+        &handle,
+        &creation_error,
+        &runtime,
+        &disposed,
+        PendingOp::Reload
+      )
+      .is_err(),
+      "an op arriving after dispose must be refused"
+    );
+    assert!(
+      queue.lock().unwrap().is_empty(),
+      "a refused op must not queue"
+    );
+    dispatch_or_queue_op(
+      &queue,
+      &handle,
+      &creation_error,
+      &runtime,
+      &disposed,
+      PendingOp::Remove,
+    )
+    .expect("the Remove op is the disposal signal itself and must pass the fence");
+    assert_eq!(
+      queue.lock().unwrap().len(),
+      1,
+      "the exempt Remove op sits in the queue for the create-drain replay"
+    );
+  }
+
+  /// UT for review #17: the pre-handshake queue is bounded — the (cap+1)-th
+  /// op is refused with an Err instead of growing the queue without bound
+  /// while create is pending, and the first `PRE_HANDSHAKE_QUEUE_CAP` ops
+  /// still queue in order.
+  /// # Brief: 1) fill the queue to the cap 2) assert the next op is refused
+  /// 3) assert exactly `PRE_HANDSHAKE_QUEUE_CAP` ops are queued.
+  #[test]
+  fn ut_pre_handshake_queue_cap_refuses_beyond_limit() {
+    let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
+    let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let runtime = BridgeExecutor::new();
+    let disposed = AtomicBool::new(false);
+
+    for _ in 0..PRE_HANDSHAKE_QUEUE_CAP {
+      dispatch_or_queue_op(
+        &queue,
+        &handle,
+        &creation_error,
+        &runtime,
+        &disposed,
+        PendingOp::Reload,
+      )
+      .expect("ops up to the cap must queue");
+    }
+    assert!(
+      dispatch_or_queue_op(
+        &queue,
+        &handle,
+        &creation_error,
+        &runtime,
+        &disposed,
+        PendingOp::Reload
+      )
+      .is_err(),
+      "the op beyond the cap must be refused"
+    );
+    assert_eq!(
+      queue.lock().unwrap().len(),
+      PRE_HANDSHAKE_QUEUE_CAP,
+      "the queue must hold exactly the capped op count"
+    );
+  }
+
+  /// UT for review W29-9: the queue-full refusal EXEMPTS `Remove`. A
+  /// `dispose_child` against a full pre-handshake queue must still be
+  /// accepted: without the exemption the create could succeed later and
+  /// replay the queued ops onto a webview whose teardown never arrived —
+  /// the ArkTS `Web` component would leak permanently.
+  /// # Brief: 1) fill the queue to the cap 2) dispatch a Remove 3) assert it
+  /// is accepted and the queue holds cap+1 ops.
+  #[test]
+  fn ut_pre_handshake_queue_cap_exempts_remove() {
+    let queue: Arc<Mutex<Vec<PendingOp>>> = Arc::new(Mutex::new(Vec::new()));
+    let handle: Arc<OnceLock<WebviewHandle>> = Arc::new(OnceLock::new());
+    let creation_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let runtime = BridgeExecutor::new();
+    let disposed = AtomicBool::new(false);
+
+    for _ in 0..PRE_HANDSHAKE_QUEUE_CAP {
+      dispatch_or_queue_op(
+        &queue,
+        &handle,
+        &creation_error,
+        &runtime,
+        &disposed,
+        PendingOp::Reload,
+      )
+      .expect("ops up to the cap must queue");
+    }
+    dispatch_or_queue_op(
+      &queue,
+      &handle,
+      &creation_error,
+      &runtime,
+      &disposed,
+      PendingOp::Remove,
+    )
+    .expect("Remove must be accepted even against a full queue");
+    assert_eq!(
+      queue.lock().unwrap().len(),
+      PRE_HANDSHAKE_QUEUE_CAP + 1,
+      "the exempt Remove sits in the queue for the create-drain replay"
+    );
+    // Control on the same queue: a non-Remove op is still refused.
+    assert!(
+      dispatch_or_queue_op(
+        &queue,
+        &handle,
+        &creation_error,
+        &runtime,
+        &disposed,
+        PendingOp::Reload
+      )
+      .is_err(),
+      "the non-Remove op beyond the cap stays refused"
+    );
+  }
+
+  // ─── Review #29: NaN / ±inf never enter the bounds cache ───────────────────
+
+  /// UT for review #29: a non-finite component is treated as "not set", the
+  /// same semantics as the sentinel — the cached value is kept instead of
+  /// being overwritten with NaN / ±inf (`bounds()` readers never see a
+  /// non-finite component from this path). A mixed partial still applies its
+  /// finite components, and a fully-finite request still replaces wholesale.
+  /// # Brief: 1) seed the cache 2) merge a NaN/±inf-carrying request 3) assert
+  /// the cache kept the finite prior values and applied the finite peers.
+  #[test]
+  fn ut_bounds_cache_screening_refuses_non_finite_components() {
+    let mut cache = Rect {
+      position: dpi::LogicalPosition::new(10.0, 20.0).into(),
+      size: dpi::LogicalSize::new(100.0, 50.0).into(),
+    };
+
+    // Same-variant partial: NaN x + ±inf height are screened; the finite
+    // peers (y, width) of the same request apply per component.
+    merge_bounds_into_cache(
+      &mut cache,
+      Rect {
+        position: dpi::LogicalPosition::new(f64::NAN, 30.0).into(),
+        size: dpi::LogicalSize::new(200.0, f64::NEG_INFINITY).into(),
+      },
+    );
+    let (x, y) = position_components(cache.position);
+    let (w, h) = size_components(cache.size);
+    assert_eq!(x, 10.0, "NaN x keeps the cached value");
+    assert_eq!(y, 30.0, "finite y of the same request is applied");
+    assert_eq!(w, 200.0, "finite width of the same request is applied");
+    assert_eq!(h, 50.0, "±inf height keeps the cached value");
+
+    // Control: an all-finite cross-variant request still replaces both axes
+    // wholesale.
+    merge_bounds_into_cache(
+      &mut cache,
+      Rect {
+        position: dpi::PhysicalPosition::new(5_i32, 6_i32).into(),
+        size: dpi::PhysicalSize::new(7_u32, 8_u32).into(),
+      },
+    );
+    let (x, y) = position_components(cache.position);
+    let (w, h) = size_components(cache.size);
+    assert_eq!(
+      x, 5.0,
+      "an all-finite cross-variant request replaces wholesale"
+    );
+    assert_eq!(
+      y, 6.0,
+      "an all-finite cross-variant request replaces wholesale"
+    );
+    assert_eq!(
+      w, 7.0,
+      "an all-finite cross-variant request replaces wholesale"
+    );
+    assert_eq!(
+      h, 8.0,
+      "an all-finite cross-variant request replaces wholesale"
+    );
+
+    // Cross-variant replace needs ALL components set: a NaN-carrying
+    // cross-variant request keeps the cached axis wholesale (the pre-#29
+    // merge would have replaced the axis with NaN inside).
+    merge_bounds_into_cache(
+      &mut cache,
+      Rect {
+        position: dpi::LogicalPosition::new(f64::NAN, 40.0).into(),
+        size: dpi::LogicalSize::new(f64::NAN, 70.0).into(),
+      },
+    );
+    let (x, y) = position_components(cache.position);
+    let (w, h) = size_components(cache.size);
+    assert_eq!(
+      x, 5.0,
+      "a NaN-carrying cross-variant position keeps the cached axis"
+    );
+    assert_eq!(
+      y, 6.0,
+      "a NaN-carrying cross-variant position keeps the cached axis"
+    );
+    assert_eq!(
+      w, 7.0,
+      "a NaN-carrying cross-variant size keeps the cached axis"
+    );
+    assert_eq!(
+      h, 8.0,
+      "a NaN-carrying cross-variant size keeps the cached axis"
+    );
+  }
+
+  // ─── Review #27: duplicate header names join instead of last-value-wins ────
+
+  /// UT for review #27: repeated header names are comma-joined into
+  /// order-preserving list form instead of structurally keeping only the last
+  /// value; single values pass through unchanged and a non-UTF-8 value still
+  /// degrades to the empty string.
+  /// # Brief: build a HeaderMap with one duplicated name + two singles, assert
+  /// the joined/single/empty shapes.
+  #[test]
+  fn ut_headers_to_btree_joins_duplicate_names() {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+      http::header::ACCEPT,
+      http::HeaderValue::from_static("text/html"),
+    );
+    headers.append(
+      http::header::ACCEPT,
+      http::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+      http::header::CACHE_CONTROL,
+      http::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+      http::header::HeaderName::from_static("x-custom"),
+      http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+    );
+    let map = headers_to_btree(&headers);
+    assert_eq!(
+      map.get("accept").map(String::as_str),
+      Some("text/html, application/json"),
+      "duplicate values must comma-join in arrival order, not last-value-wins"
+    );
+    assert_eq!(
+      map.get("cache-control").map(String::as_str),
+      Some("no-cache"),
+      "a single value passes through unchanged"
+    );
+    assert_eq!(
+      map.get("x-custom").map(String::as_str),
+      Some(""),
+      "non-UTF-8 values degrade to the empty string (pre-existing behavior)"
     );
   }
 }
