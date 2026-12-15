@@ -621,14 +621,17 @@ struct WebViewAttributes<'a> {
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   /// - **OHOS**: only controls whether the accelerator matcher consumes
-  ///   Ctrl+/-/0 before the page sees them. Ctrl+=/- page zoom is
-  ///   ArkWeb-ENGINE-native (Chromium ships those accelerators inside the
-  ///   web engine, which ArkWeb includes), so unblocked keys zoom the
-  ///   engine directly; Ctrl+0 has no native engine binding and reaches
-  ///   the page as a plain key event. `true` therefore never *creates*
-  ///   keyboard zoom — the engine already has it — it only stops the
-  ///   matcher from blocking. Pinch zoom is not gated by this flag on
-  ///   OHOS at all.
+  ///   Ctrl+/-/0 before the page sees them. ArkWeb's own Ctrl combo zoom is
+  ///   pinned off at webview build (`zoomControlAccess(false)` in
+  ///   `openharmony-ability`), so unblocked keys do not zoom the engine;
+  ///   with the flag on, the page-level handler injected by the embedding
+  ///   framework (in tauri, `zoom-hotkey.js`) performs the zoom through
+  ///   `set_webview_zoom`, including the Ctrl+0 reset. `true` therefore
+  ///   only lets the key events reach the page. Pinch zoom is not gated by
+  ///   this flag on OHOS at all. The engine pin relies on the
+  ///   `zoomControlAccess` attribute (OpenHarmony API 22+); builds whose
+  ///   compatible SDK is older emit a compatibility warning and the engine
+  ///   path is not guaranteed to be off there.
   ///
   ///   The flag is sent for every created webview (never omitted), and the
   ///   accelerator matcher keys on the whole window: a webview created later
@@ -1400,12 +1403,12 @@ impl<'a> WebViewBuilder<'a> {
   ///
   /// - **OHOS**: gestures are never gated (no WebView2-style best-effort
   ///   limitation); the flag only controls whether the accelerator matcher
-  ///   consumes Ctrl+/-/0. Ctrl+=/- page zoom is ArkWeb-ENGINE-native
-  ///   (Chromium ships those accelerators inside the web engine, which
-  ///   ArkWeb includes), so unblocked keys zoom the engine directly; Ctrl+0
-  ///   has no native engine binding and reaches the page as a plain key
-  ///   event. `true` therefore never *creates* keyboard zoom — the engine
-  ///   already has it — it only stops the matcher from blocking.
+  ///   consumes Ctrl+/-/0. ArkWeb's own Ctrl combo zoom is pinned off at
+  ///   webview build (`zoomControlAccess(false)`), so with the flag on the
+  ///   page-level handler injected by the embedding framework (in tauri,
+  ///   `zoom-hotkey.js`) performs the zoom through `set_webview_zoom`,
+  ///   including the Ctrl+0 reset; with it off the matcher consumes the
+  ///   combos and the page sees nothing.
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   pub fn with_hotkeys_zoom(mut self, zoom: bool) -> Self {
@@ -2483,9 +2486,9 @@ impl WebView {
   ///   `NaN`/±inf pass through and are rejected by the handle layer's
   ///   precheck. ArkWeb itself can reject the call when the Web component's
   ///   `zoomAccess` is off (the plugin pins it on at webview build). Drift
-  ///   (disclosed): native zoom paths — pinch gestures and the
-  ///   engine-native Ctrl+=/- accelerators — change the actual level
-  ///   without updating wry's model, and an ASYNC `set_zoom` failure
+  ///   (disclosed): pinch gestures change the actual level without updating
+  ///   wry's model (the engine's Ctrl+=/- combo zoom is pinned off at
+  ///   webview build, so it no longer drifts), and an ASYNC `set_zoom` failure
   ///   (logged at `warn`) likewise leaves the model optimistic after it
   ///   was advanced on dispatch, so a programmatic zoom issued after
   ///   either computes its factor against a stale baseline. The applied
