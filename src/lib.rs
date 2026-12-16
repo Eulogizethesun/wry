@@ -632,8 +632,9 @@ struct WebViewAttributes<'a> {
   ///   desktop-only command in tauri). Pinch zoom is not gated by this flag
   ///   on OHOS at all. The engine pin relies on the
   ///   `zoomControlAccess` attribute (OpenHarmony API 22+); builds whose
-  ///   compatible SDK is older emit a compatibility warning and the engine
-  ///   path is not guaranteed to be off there.
+  ///   compatible SDK is older cannot disable it and keep the engine combo
+  ///   path (known limitation: relative engine steps can stack with the
+  ///   polyfill's absolute targets there).
   ///
   ///   The flag is sent for every created webview (never omitted), and the
   ///   accelerator matcher keys on the whole window: a webview created later
@@ -1406,7 +1407,8 @@ impl<'a> WebViewBuilder<'a> {
   /// - **OHOS**: gestures are never gated (no WebView2-style best-effort
   ///   limitation); the flag only controls whether the accelerator matcher
   ///   consumes Ctrl+/-/0. ArkWeb's own Ctrl combo zoom is pinned off at
-  ///   webview build (`zoomControlAccess(false)`), so with the flag on the
+  ///   webview build (`zoomControlAccess(false)`, API 22+; older APIs keep
+  ///   the engine path), so with the flag on the
   ///   page-level handler injected by the embedding framework (in tauri,
   ///   `zoom-hotkey.js`; OHOS desktop only — `set_webview_zoom` is not
   ///   registered on OHOS mobile, where the keys are let through but nothing
