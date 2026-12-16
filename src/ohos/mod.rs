@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use super::WebViewAttributes;
@@ -28,6 +28,27 @@ pub use openharmony_ability_plugin_webview::WebviewBridgePlugin;
 /// ([`refresh_url_cache_from_bridge`] and the thread classification in
 /// [`ohos_main_thread_status`]). Set once by [`set_ohos_app`].
 static SYNC_APP: OnceLock<OpenHarmonyApp> = OnceLock::new();
+
+/// N-API main-thread `Env` captured from the embedding runtime's NAPI init
+/// entry. `openharmony-ability` #150 removed the process-global thread-local
+/// env helper, so the runtime publishes the main-thread `Env` here for wry's
+/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]).
+static MAIN_THREAD_ENV: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Records the N-API main-thread `Env` for wry's synchronous bridge calls.
+/// Called once by the embedding runtime from its NAPI initialization entry.
+pub fn set_ohos_env(env: &openharmony_ability::napi_ohos::Env) {
+  MAIN_THREAD_ENV.store(env.raw() as *mut std::ffi::c_void, Ordering::Release);
+}
+
+fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
+  let raw = MAIN_THREAD_ENV.load(Ordering::Acquire);
+  if raw.is_null() {
+    None
+  } else {
+    Some(openharmony_ability::napi_ohos::Env::from_raw(raw as *mut _))
+  }
+}
 
 /// Sets up the synchronous webview bridge used by the main-thread
 /// `cookies_for_url` / `url()` paths: registers the `ohos.webview-sync` Rust
@@ -345,16 +366,14 @@ fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
     log::debug!("[wry] url(): sync bridge app not set, keeping cached url");
     return;
   };
-  // The sync bridge needs the scoped N-API `Env`; the render entry records the
-  // main-thread one in a thread-local, and we only reach this path on the main
-  // thread (`ohos_main_thread_status` proved it).
-  let env_cell = openharmony_ability::get_main_thread_env();
-  let env_ref = env_cell.borrow();
-  let Some(env) = env_ref.as_ref() else {
+  // The sync bridge needs the main-thread N-API `Env`; the embedding runtime
+  // publishes it via [`set_ohos_env`], and we only reach this path on the
+  // main thread (`ohos_main_thread_status` proved it).
+  let Some(env) = main_thread_env() else {
     log::debug!("[wry] url(): main-thread N-API env not recorded, keeping cached url");
     return;
   };
-  match app.get_url_sync(env, webview_id) {
+  match app.get_url_sync(&env, webview_id) {
     Ok(url) => *cache.lock().unwrap() = url,
     Err(e) => log::debug!("[wry] url(): main-thread sync bridge failed, keeping cached url: {e}"),
   }
@@ -773,7 +792,7 @@ impl PendingOp {
         }
       }
       PendingOp::SetBounds(x, y, w, h) => {
-        if let Err(e) = handle.set_bounds(x, y, w, h).await {
+        if let Err(e) = handle.set_bounds(Some(x), Some(y), Some(w), Some(h)).await {
           log::warn!("[wry] pending set_bounds failed: {}", e);
         }
       }
@@ -1387,11 +1406,11 @@ impl InnerWebView {
     let use_https = pl_attrs.use_https;
     let drag_drop_overlay = pl_attrs.drag_drop_overlay;
     let fullscreen_changed_handler = pl_attrs.fullscreen_changed_handler;
-    let bridge_runtime = pl_attrs.bridge_runtime.ok_or_else(|| {
-      Error::OpenHarmonyInitError(
+    if pl_attrs.bridge_runtime.is_none() {
+      return Err(Error::OpenHarmonyInitError(
         "BridgeRuntime not provided — call with_bridge_runtime() on the builder".into(),
-      )
-    })?;
+      ));
+    }
 
     log::info!(
       "[WRY OHOS] build: use_https={}, drag_drop_overlay={}, custom_protocols={}",
@@ -1400,7 +1419,16 @@ impl InnerWebView {
       custom_protocols.len()
     );
 
-    let client = WebviewClient::from_bridge(bridge_runtime);
+    // The bridge session's WebviewClient is resolved through the app handle
+    // and the session-registered WebviewBridgePlugin (ability #150 removed the
+    // free bridge_runtime constructor).
+    let app = SYNC_APP.get().ok_or_else(|| {
+      Error::OpenHarmonyInitError(
+        "OHOS app not initialized — call wry::set_ohos_app before building a webview".into(),
+      )
+    })?;
+    let client = WebviewClient::new(app)
+      .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?;
     let runtime = BridgeExecutor::new();
 
     // State shared with callbacks
@@ -1659,7 +1687,7 @@ impl InnerWebView {
     }
 
     callbacks_builder
-      .build()
+      .build(&client)
       .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?;
 
     // 3. Register IPC handler via WebviewJavascriptProxyBuilder (before create)
@@ -1688,7 +1716,7 @@ impl InnerWebView {
           let request = Request::builder().uri(uri).body(message).unwrap();
           (handler.0)(request);
         })
-        .build()
+        .build(&client)
         .map_err(|e| Error::OpenHarmonyWebviewError(format!("Failed to register IPC proxy: {}", e)))
         // Review #2: the callbacks bundle is already registered at this
         // point and the async create (with its Err-arm rollback) was never
