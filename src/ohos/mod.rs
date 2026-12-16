@@ -10,12 +10,12 @@ use crate::{
 };
 use cookie::Cookie;
 use http::{Request, Response, Uri};
-use openharmony_ability::MainThreadStatus;
+use openharmony_ability::OpenHarmonyApp;
 use openharmony_ability_plugin_webview::{
   Either, WebviewCallbacksBuilder, WebviewClient, WebviewCreateRequest,
   WebviewDownloadStartResponse, WebviewFullScreenChangeEvent, WebviewHandle,
   WebviewHttpsInterceptResponse, WebviewInitializationScript, WebviewJavascriptProxyBuilder,
-  WebviewPdfConfig, WebviewProtocol, WebviewProtocolOptions, WebviewStyle,
+  WebviewPdfConfig, WebviewProtocol, WebviewProtocolOptions, WebviewStyle, WebviewSyncExt,
 };
 
 /// Re-exported so the runtime layer (`tauri-runtime-wry`) can register the
@@ -24,28 +24,35 @@ use openharmony_ability_plugin_webview::{
 /// registering it, `create` fails with "not installed for '<module>'".
 pub use openharmony_ability_plugin_webview::WebviewBridgePlugin;
 
-/// Sets up the synchronous webview-cookie bridge (`ohos.webview-cookie`) used
-/// by main-thread `cookies_for_url` calls: registers the plugin on the app and
-/// caches the app handle for the sync calls. Call once during OHOS app setup —
-/// mirrors `tray_icon::set_ohos_app`.
+/// Process-global app handle backing wry's synchronous bridge paths
+/// ([`refresh_url_cache_from_bridge`] and the thread classification in
+/// [`ohos_main_thread_status`]). Set once by [`set_ohos_app`].
+static SYNC_APP: OnceLock<OpenHarmonyApp> = OnceLock::new();
+
+/// Sets up the synchronous webview bridge used by the main-thread
+/// `cookies_for_url` / `url()` paths: registers the `ohos.webview-sync` Rust
+/// plugin on the app and caches the app handle for later sync calls. Call once
+/// during OHOS app setup — mirrors `tray_icon::set_ohos_app`.
 ///
-/// The ArkTS counterpart (`WebviewCookiePlugin`) must be present in the host
-/// Ability's `bridgePlugins` list; without it the main-thread cookie fetch
-/// fails with an explicit bridge error (no silent empty results).
+/// The ArkTS counterpart (`WebviewSyncPlugin`) must be present in the host
+/// Ability's `bridgePlugins` list; without it a main-thread URL read fails with
+/// an explicit bridge error, which [`refresh_url_cache_from_bridge`] logs and
+/// absorbs (the cached URL is kept). Cookie reads do not go through the bridge
+/// any more — they use the native ArkWeb `CookieManager` directly — but the app
+/// handle is also what tells wry whether the caller runs on the main thread.
 ///
-/// Registration errors are not propagated: on failure this logs via
-/// `log::error!` and returns normally (same swallow semantics as
-/// `tray_icon::set_ohos_app`). A swallowed failure then surfaces as an
-/// explicit `Err` from the first main-thread `cookies_for_url` call
-/// ("webview cookie sync app not set — the embedding runtime must call
-/// wry::set_ohos_app during setup"), never as silent empty results.
-/// Calling this twice is harmless: the second registration attempt is
-/// rejected by the bridge registry and only logged; the first
-/// registration stays in effect.
-pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
-  if let Err(e) = openharmony_ability_plugin_webview::set_cookie_sync_app(&app) {
+/// Calling this twice is harmless: the first call owns the handle and the
+/// registration.
+pub fn set_ohos_app(app: OpenHarmonyApp) {
+  if SYNC_APP.set(app.clone()).is_err() {
+    log::debug!("[wry] set_ohos_app called twice; keeping the first app handle");
+    return;
+  }
+  if let Err(e) =
+    app.register_plugin(openharmony_ability_plugin_webview::WebviewSyncBridgePlugin)
+  {
     log::error!(
-      "[wry] failed to set up the webview-cookie sync bridge: {}",
+      "[wry] failed to register the webview sync bridge: {}",
       e
     );
   }
@@ -293,15 +300,61 @@ fn dispose_once(disposed: &AtomicBool) -> bool {
 
 // --- #192: url() three-state main-thread sync refresh ---------------------------
 
-/// Refreshes `cache` from the live controller URL through the `ohos.webview-url`
-/// main-thread sync bridge (ArkTS `getUrlSync`). Runs ONLY on the NAPI main
-/// thread -- the MainThreadSync bridge contract (`with_main_thread_bridge` is a
-/// re-entrant direct call, so there is no timeout construct on this path at
-/// all: zero recv_timeout, zero block_on). Any failure -- sync app not
+/// Which role the calling thread plays for the synchronous bridge.
+///
+/// Mirrors the tri-state classification `cookies_for_url` documents: a
+/// main-thread caller cannot block on the async bridge (its TSFN response
+/// needs that same thread to pump), so it uses the re-entrant sync path
+/// instead; a worker can block; an unclassified caller (no bridge session yet)
+/// must not touch either path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainThreadStatus {
+  Main,
+  Worker,
+  Uninitialized,
+}
+
+/// Classifies the calling thread from the live bridge session.
+///
+/// The authoritative answer is the session's own main-thread id
+/// ([`openharmony_ability::BridgeRuntime::is_main_thread`]), not a
+/// first-construction heuristic (a direct-wry embedder may build the first
+/// webview on a worker; the old heuristic then misrecorded that thread as main
+/// forever). Without an app handle or an active session the answer is
+/// `Uninitialized`: the render entry has not run, so no sync call is safe.
+fn ohos_main_thread_status() -> MainThreadStatus {
+  let Some(app) = SYNC_APP.get() else {
+    return MainThreadStatus::Uninitialized;
+  };
+  match app.bridge() {
+    Ok(bridge) if bridge.is_main_thread() => MainThreadStatus::Main,
+    Ok(_) => MainThreadStatus::Worker,
+    Err(_) => MainThreadStatus::Uninitialized,
+  }
+}
+
+/// Refreshes `cache` from the live controller URL through the `ohos.webview-sync`
+/// main-thread sync bridge (ArkTS `WebviewSyncPlugin`). Runs ONLY on the NAPI
+/// main thread -- the MainThreadSync bridge contract (`with_main_thread_bridge`
+/// is a re-entrant direct call, so there is no timeout construct on this path
+/// at all: zero recv_timeout, zero block_on). Any failure -- sync app not
 /// registered, main-thread Env gone, bridge error -- keeps the cached value
 /// with a debug log: `url()` never fails just because the sync bridge does.
 fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
-  match openharmony_ability_plugin_webview::webview_url_on_main_thread(webview_id) {
+  let Some(app) = SYNC_APP.get() else {
+    log::debug!("[wry] url(): sync bridge app not set, keeping cached url");
+    return;
+  };
+  // The sync bridge needs the scoped N-API `Env`; the render entry records the
+  // main-thread one in a thread-local, and we only reach this path on the main
+  // thread (`ohos_main_thread_status` proved it).
+  let env_cell = openharmony_ability::get_main_thread_env();
+  let env_ref = env_cell.borrow();
+  let Some(env) = env_ref.as_ref() else {
+    log::debug!("[wry] url(): main-thread N-API env not recorded, keeping cached url");
+    return;
+  };
+  match app.get_url_sync(env, webview_id) {
     Ok(url) => *cache.lock().unwrap() = url,
     Err(e) => log::debug!("[wry] url(): main-thread sync bridge failed, keeping cached url: {e}"),
   }
@@ -318,7 +371,7 @@ fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
 ///    never observes.
 /// 2. **Worker** -- zero bridge traffic: return the cache (prefilled with the
 ///    initial URL at creation, updated by page events).
-/// 3. **Uninitialized** (render entry not yet run) -- thread classification is
+/// 3. **Uninitialized** (no bridge session yet) -- thread classification is
 ///    impossible, so no bridge call is safe either way: return the cache.
 ///
 /// No path blocks: the only bridge touch is the re-entrant MainThreadSync
@@ -403,9 +456,9 @@ impl BridgeExecutor {
     // runtime.
     //
     // Thread classification for sync-vs-async dispatch lives in
-    // `cookies_for_url` via openharmony-ability's render-entry signal
-    // (`main_thread_status`), NOT here. The old design captured "the thread
-    // that first constructed this executor" as the main thread — an unproven
+    // `ohos_main_thread_status` (the live bridge session's own main-thread
+    // id), NOT here. The old design captured "the thread that first
+    // constructed this executor" as the main thread — an unproven
     // assumption that misclassified direct-wry embedders building their first
     // webview on a worker, which was then misrecorded as main forever
     // (issue #145).
@@ -933,7 +986,8 @@ pub(crate) struct InnerWebView {
   /// setters only (`zoom` / `zoomIn` ×1.25 / `zoomOut` ×0.8) — so the
   /// current level has to be tracked cache-on-set. Drift disclosure (the
   /// same class the 2026-11-12 model had): ArkWeb-native zoom paths outside
-  /// wry — pinch gestures and the engine-native Ctrl+=/- accelerators —
+  /// wry — pinch gestures (the engine's Ctrl+=/- accelerators are pinned off
+  /// at webview build on API 22+, where `zoomControlAccess` exists) —
   /// change the actual level without touching this model, so a programmatic
   /// zoom issued after a native zoom computes its factor against a stale
   /// baseline. A dispatch failure never writes the model (the op never
@@ -955,9 +1009,9 @@ pub(crate) struct InnerWebView {
   #[cfg(any(debug_assertions, feature = "devtools"))]
   devtools_open: Arc<AtomicBool>,
   /// #188: the creation-time incognito flag (`WebViewAttributes.incognito`).
-  /// The main-thread `cookies_for_url` sync bridge is id-less, so the store
-  /// selector has to travel with the caller -- retained here and passed to
-  /// `cookies_for_url_on_main_thread(url, incognito)`.
+  /// The main-thread `cookies_for_url` path reads the ArkWeb `CookieManager`
+  /// natively, and the store selector has to travel with the caller --
+  /// retained here and passed to `fetch_cookies_sync(url, incognito, ...)`.
   incognito: bool,
   // #189: the `is_child` field was removed -- disposal is now unified for main
   // and child webviews ([`InnerWebView::dispose_child`]); child-only behavior
@@ -1396,7 +1450,8 @@ impl InnerWebView {
 
     // Scale-change diagnostic (debug builds only, review #13): ArkWeb's
     // `onScaleChange` fires for every zoom change source — programmatic
-    // `zoom()`, pinch, engine-native Ctrl+=/- — and is the ONLY observable
+    // `zoom()`, pinch (the engine's Ctrl+=/- combo zoom is pinned off at
+    // webview build on API 22+) — and is the ONLY observable
     // of the webview's actual zoom level: ArkWeb exposes no zoom getter,
     // and `zoom()` applies a deterministic multiplicative factor whose
     // landing level depends on the current scale (see
@@ -1458,6 +1513,8 @@ impl InnerWebView {
         WebviewDownloadStartResponse {
           allow,
           temp_path: path.to_str().map(|s| s.to_string()),
+          // Decided synchronously here, so the download may start immediately.
+          defer_start: None,
         }
       });
     }
@@ -1792,19 +1849,21 @@ impl InnerWebView {
         // `WebviewStyle.visible` wire field (zero NAPI change); the ArkTS
         // receiver treats `true`/unset identically.
         visible: Some(visible),
-        // #188 (design D9): forward the incognito flag through the new
-        // `WebviewStyle.incognito` wire field (Option<bool>,
-        // skip-serialized): `true` maps to `Some(true)` -- the ArkTS receiver
-        // passes `incognitoMode: true` as a `Web({...})` constructor option
-        // (`WebOptions.incognitoMode`, d.ts first doc block @since 11) and
-        // carries the flag to the cookie sync bridge as its third parameter;
-        // the default `false` stays `None`, keeping the payload byte-identical
-        // to the pre-#188 wire (zero change for existing apps).
-        incognito: incognito.then_some(true),
+        // #188 (design D9): the incognito flag travels on the create request
+        // (`WebviewCreateRequest.incognito`), not on the style: the ArkTS
+        // receiver passes `incognitoMode: true` as a `Web({...})` constructor
+        // option (`WebOptions.incognitoMode`, d.ts first doc block @since 11)
+        // and carries the flag to the cookie sync bridge as its third
+        // parameter. Setting it only when requested keeps the default `false`
+        // payload byte-identical to the pre-#188 wire.
         ..Default::default()
       })
       .initialization_scripts(merged_scripts)
       .transparent(transparent);
+
+    if incognito {
+      create_req = create_req.incognito(true);
+    }
 
     // Set url or html. `url` wins when both are provided — the documented
     // cross-platform contract (`WebViewAttributes::html`: "This will be
@@ -2129,7 +2188,7 @@ impl InnerWebView {
   // Pattern C: cached, with a main-thread synchronous refresh (#192).
   pub fn url(&self) -> Result<String> {
     url_with_main_thread_refresh(
-      openharmony_ability::main_thread_status(),
+      ohos_main_thread_status(),
       &self.id,
       &self.url_cache,
     )
@@ -2366,7 +2425,7 @@ impl InnerWebView {
     // residual staleness window there is the navigation-start → page-begin
     // gap, same as before.
     let url = url_with_main_thread_refresh(
-      openharmony_ability::main_thread_status(),
+      ohos_main_thread_status(),
       &self.id,
       &self.url_cache,
     )?;
@@ -2388,7 +2447,7 @@ impl InnerWebView {
         // Worker / Uninitialized keep the cache-only behavior (no bridge
         // touch), the same arms `url()` documents.
         let current_url = url_with_main_thread_refresh(
-          openharmony_ability::main_thread_status(),
+          ohos_main_thread_status(),
           &self.id,
           &self.url_cache,
         )?;
@@ -2423,33 +2482,28 @@ impl InnerWebView {
   }
 
   pub fn cookies_for_url(&self, url: &str) -> Result<Vec<Cookie<'static>>> {
-    // Thread classification uses the authoritative render-entry signal from
-    // openharmony-ability (the XComponent render entry records the NAPI main
-    // thread), NOT the id of the thread that built the first webview — a
-    // direct-wry embedder can build the first webview on a worker, which the
-    // old first-construction heuristic would then misrecord as main forever
-    // (issue #145).
-    match openharmony_ability::main_thread_status() {
+    // Thread classification uses the live bridge session's own main-thread id
+    // ([`ohos_main_thread_status`]), NOT the id of the thread that built the
+    // first webview — a direct-wry embedder can build the first webview on a
+    // worker, which the old first-construction heuristic would then misrecord
+    // as main forever (issue #145).
+    match ohos_main_thread_status() {
       MainThreadStatus::Main => {
         // Main thread: the async bridge is unusable here — its TSFN response
         // needs this very thread to pump, so blocking on it would deadlock.
-        // Fetch synchronously through the dedicated `ohos.webview-cookie`
-        // MainThreadSync plugin (ArkTS `fetchCookieSync`) instead. Returns
-        // the real cookies rather than the old silent empty (issue #110).
-        // #188: the incognito flag rides along -- the sync request is
-        // id-less, so without it the ArkTS side could only ever read the
-        // default store and an incognito webview's main-thread probe would
-        // silently observe non-incognito cookies.
+        // Read the ArkWeb `CookieManager` natively instead
+        // (`fetch_cookies_sync`; no bridge round trip, no `Env`). Returns the
+        // real cookies rather than the old silent empty (issue #110).
+        // #188: the incognito flag rides along — the native read takes the
+        // store selector explicitly, so an incognito webview's main-thread
+        // probe observes the ephemeral store's cookies.
         let cookie_str =
-          openharmony_ability_plugin_webview::cookies_for_url_on_main_thread(
-            url,
-            self.incognito,
-          )
-          .map_err(|e| {
-            Error::OpenHarmonyWebviewError(format!(
-              "cookies_for_url (main-thread sync bridge): {e}"
-            ))
-          })?;
+          openharmony_ability_plugin_webview::fetch_cookies_sync(url, self.incognito, false)
+            .map_err(|e| {
+              Error::OpenHarmonyWebviewError(format!(
+                "cookies_for_url (native cookie manager): {e}"
+              ))
+            })?;
         Ok(parse_cookie_string(&cookie_str))
       }
       MainThreadStatus::Worker => {
@@ -2487,14 +2541,15 @@ impl InnerWebView {
           .map_err(|e| Error::OpenHarmonyWebviewError(format!("cookies_for_url: {e}")))?;
         Ok(parse_cookie_string(&cookie_str))
       }
-      // The render entry has not run yet, so we cannot prove which thread we
-      // are on. The async branch's blocking wait is only safe once the real
-      // main thread is known to pump the TSFN response; instead of gambling
-      // on a 3s freeze (the failure mode the old heuristic could hit on
-      // issue #145), fail fast with an explicit error. Once `render()` runs
-      // this state disappears for the rest of the process lifetime.
+      // No active bridge session yet (or the app handle was never installed
+      // by the embedding runtime), so we cannot prove which thread we are on.
+      // The async branch's blocking wait is only safe once the real main
+      // thread is known to pump the TSFN response; instead of gambling on a
+      // 3s freeze (the failure mode the old heuristic could hit on issue
+      // #145), fail fast with an explicit error. Once the session begins this
+      // state disappears.
       MainThreadStatus::Uninitialized => Err(Error::OpenHarmonyWebviewError(
-        "cookies_for_url: main-thread env not initialized (XComponent render entry not yet run); cannot classify caller thread"
+        "cookies_for_url: no active OHOS bridge session (or wry::set_ohos_app was not called during setup); cannot classify caller thread"
           .into(),
       )),
     }

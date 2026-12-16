@@ -625,10 +625,12 @@ struct WebViewAttributes<'a> {
   ///   pinned off at webview build (`zoomControlAccess(false)` in
   ///   `openharmony-ability`), so unblocked keys do not zoom the engine;
   ///   with the flag on, the page-level handler injected by the embedding
-  ///   framework (in tauri, `zoom-hotkey.js`) performs the zoom through
-  ///   `set_webview_zoom`, including the Ctrl+0 reset. `true` therefore
-  ///   only lets the key events reach the page. Pinch zoom is not gated by
-  ///   this flag on OHOS at all. The engine pin relies on the
+  ///   framework (in tauri, `zoom-hotkey.js`; injected on OHOS desktop only)
+  ///   performs the zoom through `set_webview_zoom`, including the Ctrl+0
+  ///   reset. `true` therefore only lets the key events reach the page; on
+  ///   OHOS mobile nothing executes the zoom (`set_webview_zoom` is a
+  ///   desktop-only command in tauri). Pinch zoom is not gated by this flag
+  ///   on OHOS at all. The engine pin relies on the
   ///   `zoomControlAccess` attribute (OpenHarmony API 22+); builds whose
   ///   compatible SDK is older emit a compatibility warning and the engine
   ///   path is not guaranteed to be off there.
@@ -1406,9 +1408,11 @@ impl<'a> WebViewBuilder<'a> {
   ///   consumes Ctrl+/-/0. ArkWeb's own Ctrl combo zoom is pinned off at
   ///   webview build (`zoomControlAccess(false)`), so with the flag on the
   ///   page-level handler injected by the embedding framework (in tauri,
-  ///   `zoom-hotkey.js`) performs the zoom through `set_webview_zoom`,
-  ///   including the Ctrl+0 reset; with it off the matcher consumes the
-  ///   combos and the page sees nothing.
+  ///   `zoom-hotkey.js`; OHOS desktop only — `set_webview_zoom` is not
+  ///   registered on OHOS mobile, where the keys are let through but nothing
+  ///   zooms) performs the zoom through `set_webview_zoom`, including the
+  ///   Ctrl+0 reset; with it off the matcher consumes the combos and the
+  ///   page sees nothing.
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   pub fn with_hotkeys_zoom(mut self, zoom: bool) -> Self {
