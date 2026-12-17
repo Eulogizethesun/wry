@@ -775,33 +775,38 @@ enum PendingOp {
   SetDevtools(Arc<AtomicBool>),
 }
 
-/// Review #41: settle window for the orphaned print-temp sweep below, in
-/// seconds past the create-pdf OR print failure that scheduled it (review
-/// W29-13 added the print arm). The ArkTS `create-pdf` operation is
-/// NOT cancelled by the bridge timeout (JS has no cooperative cancellation),
-/// and its `openSync(CREATE|TRUNC)` RE-CREATES the file after an immediate
-/// delete — so the sweep must wait for the in-flight write to settle. The
-/// 60s heavy-action budget (companion `snapshot_call_options`,
-/// plugin-webview) has already elapsed when this runs only on the TIMEOUT
-/// path (180s total there); an ArkTS quick `success:false` — or a failure
-/// that surfaces before the call even runs — fires at ~t=0, so its sweep
-/// runs ~120s past the failure. 120s in both shapes leaves a
+/// Settle window for the orphaned print-temp sweep below, in seconds past
+/// the failed step (or completed `PendingOp::Print`) that scheduled it. The
+/// ArkTS `create-pdf` operation is NOT cancelled by the bridge timeout (JS
+/// has no cooperative cancellation), and it writes `${path}.tmp.<ts>.<seq>`
+/// then commits with `renameSync(tempPath, path)` — so a late commit RE-CREATES
+/// `path` after an immediate delete and the sweep must wait for the in-flight
+/// write to settle. The 60s heavy-action budget (companion
+/// `snapshot_call_options`, plugin-webview) has already elapsed when this runs
+/// only on the TIMEOUT path (180s total there); an ArkTS quick `success:false`
+/// — or a failure that surfaces before the call even runs — fires at ~t=0, so
+/// its sweep runs ~120s past the failure. 120s in both shapes leaves a
 /// generous margin for the still-running ArkTS write before the sweep.
+/// On the success path it matches the print task's own 120s pending timer:
+/// a dialog left open longer can lose the temp file before the spooler
+/// reads it — accepted, as the dialog normally closes (print/cancel) well
+/// inside the window.
 const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
 
 /// Review #41: best-effort delayed sweep for the `wry_print_*.pdf` temp file
-/// of a FAILED `create-pdf` step or a FAILED `print` step (review W29-13
-/// added the print arm: a print that fails before the ArkTS `printPdf` body
-/// runs never reaches printPdf's own `unlinkSync`). The ArkTS-side
-/// `unlinkSync` lives only in
-/// `printPdf`'s cleanup, and `printPdf` is only reached by the "print" action
-/// — which the failed-create-pdf arm skips — so without this sweep a
-/// create_pdf failure (including the bridge's 60s timeout) leaves the temp
-/// file in the sandbox forever: the ArkTS op is not cancelled by the timeout
-/// and still writes the file afterwards, with nobody left to delete it.
+/// created by `InnerWebView::print`. Runs for every `PendingOp::Print`
+/// outcome:
+/// - FAILED `create-pdf` (including the bridge's 60s timeout): the ArkTS op
+///   is not cancelled by the timeout and still writes the file afterwards,
+///   so without the sweep it stays in the sandbox forever.
+/// - FAILED `print` (review W29-13): the call can fail before the ArkTS
+///   `printPdf` body runs, so nothing else ever touches the file.
+/// - SUCCESS: the current ability's `printPdf` treats the supplied path as
+///   caller-owned and never deletes it (the pre-#150 ArkTS `unlinkSync` is
+///   gone), so this sweep is the only cleanup of the temp file wry created.
 ///
-/// Race constraint (disclosed): because that late ArkTS write RE-CREATES the
-/// file after any earlier delete, an immediate sweep would be undone — hence
+/// Race constraint (disclosed): because a late ArkTS commit RE-CREATES the
+/// file after an earlier delete, an immediate sweep would be undone — hence
 /// the delayed sweep ([`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically
 /// slow ArkTS write that settles AFTER the sweep can still recreate the file
 /// and leak it; that residual window is accepted rather than guarded (a
@@ -990,29 +995,21 @@ impl PendingOp {
       PendingOp::Print(path) => {
         if let Err(e) = handle.create_pdf(&path, None).await {
           log::warn!("[wry] pending create_pdf failed: {}", e);
-          // Review #41: the failed create-pdf arm skips `print`, which is the
-          // only path that schedules the ArkTS-side temp-file cleanup — and
-          // the ArkTS create-pdf op keeps running past this failure (bridge
-          // timeouts do not cancel it) and still writes the file. Schedule
-          // the delayed best-effort sweep so the temp file does not stay in
-          // the sandbox forever.
-          schedule_print_temp_cleanup(&path);
+          // Review #41: the failed create-pdf arm skips `print`, and the
+          // ArkTS create-pdf op keeps running past this failure (bridge
+          // timeouts do not cancel it) and still writes the file.
         } else if let Err(e) = handle.print(&path).await {
           log::warn!("[wry] pending print failed: {}", e);
           // Review W29-13: the print call can fail BEFORE the ArkTS
           // `printPdf` body runs — an inactive bridge context, a disposed
-          // surface, or a transport failure (any failure that surfaces
-          // before the ArkTS body executes; the current ability head's
-          // printPdf does not consult a controller entry, so a controller
-          // race is not one of them) — and that
-          // failure path never reaches printPdf's own `unlinkSync`, so the
-          // temp PDF would leak exactly like the create-pdf arm above. When
-          // printPdf DID run and failed, its cleanup already removed the
-          // file and this sweep is a harmless no-op (NotFound = success);
-          // when a print is still in flight elsewhere the 120s settle
-          // window covers it.
-          schedule_print_temp_cleanup(&path);
+          // surface, or a transport failure.
         }
+        // The sweep runs for every outcome: after a failed step (the ArkTS
+        // op may still write the file late) and after a successful print
+        // (the current ability's `printPdf` treats the path as caller-owned
+        // and never deletes it — pre-#150 it unlinked on task finish, so
+        // this sweep is now the only cleanup of the wry-owned temp file).
+        schedule_print_temp_cleanup(&path);
       }
       PendingOp::Eval(js, callback) => {
         let result = handle.evaluate_script(js).await;
