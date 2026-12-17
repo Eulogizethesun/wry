@@ -252,15 +252,15 @@ pub(crate) fn virtual_pixel_ratio() -> f64 {
 /// display binding.
 ///
 /// Gate F6 (PR#26 review round 2): a `Physical` component carrying the
-/// [`I32_MIN_SENTINEL`] is screened BEFORE the division. The ArkTS render
-/// layer receives logical values and identifies unset components by exact
-/// equality with the sentinel; a blind `x / vp` would destroy that exact
-/// value (i32::MIN / 1.9 != i32::MIN) and the sentinel would be applied as a
-/// real position. A sentinel component therefore maps 1:1 onto the sentinel
-/// logical value - the cache merge ([`merge_bounds_into_cache`]) and the
-/// ArkTS side then judge the identical value. `Logical` inputs need no
-/// screening: `to_logical` is an identity there, so a sentinel component
-/// already reaches the render layer untouched.
+/// [`I32_MIN_SENTINEL`] is screened BEFORE the division. wry identifies unset
+/// components by exact equality with the sentinel in the cache merge
+/// ([`merge_bounds_into_cache`]) and in `PendingOp::SetBounds`, which
+/// translates them to `None` before calling the ability's `set_bounds`; a
+/// blind `x / vp` would destroy that exact value (i32::MIN / 1.9 != i32::MIN)
+/// and the sentinel would be treated as a real position. A sentinel component
+/// therefore maps 1:1 onto the sentinel logical value. `Logical` inputs need
+/// no screening: `to_logical` is an identity there, so a sentinel component
+/// already reaches wry's sentinel checks untouched.
 pub(crate) fn geometry_to_logical_vp(value: dpi::Position, vp: f64) -> (f64, f64) {
   let (raw_x, raw_y) = position_components(value);
   let (x, y): (f64, f64) = value.to_logical::<f64>(vp).into();
@@ -295,8 +295,9 @@ pub(crate) fn size_to_logical_vp(value: dpi::Size, vp: f64) -> (f64, f64) {
 /// contract (tauri-runtime-wry `OHOS_BOUNDS_UNSET`, issue
 /// Eulogizethesun/tauri#241): `i32::MIN` widened to f64. tauri-runtime-wry
 /// sends it as a LOGICAL whole-axis pair (`ohos_unspecified_position` /
-/// `ohos_unspecified_size`) so the exact value reaches the ArkTS render layer,
-/// which skips sentinel components and applies only the set ones.
+/// `ohos_unspecified_size`). wry keeps the exact value for its cache merge and
+/// translates it to `None` in `PendingOp::SetBounds`; the ability layer treats
+/// a `None` component as untouched and applies only the set ones.
 const I32_MIN_SENTINEL: f64 = i32::MIN as f64;
 
 /// Raw (x, y) components of a `dpi::Position` with NO logical/physical
@@ -324,9 +325,10 @@ fn size_components(s: dpi::Size) -> (f64, f64) {
 /// position/size.
 ///
 /// Gate F5 (PR#26 review round 2): the merge is per COMPONENT, matching the
-/// ArkTS render layer's granularity (it skips sentinel components and
-/// applies only the set ones). Whether a single-component sentinel can
-/// arrive splits by input surface. The internal producers -
+/// ability `set_bounds` wire's granularity (sentinel components become `None`
+/// and are left untouched while the set ones apply). Whether a
+/// single-component sentinel can arrive splits by input surface. The internal
+/// producers -
 /// tauri-runtime-wry's own construction sites - never emit a
 /// single-component sentinel: the `SetSize` and `SetPosition` construction
 /// sites send whole-axis sentinel pairs (`SetSize` rides
@@ -382,10 +384,13 @@ fn size_components(s: dpi::Size) -> (f64, f64) {
 /// `set_bounds` overwrote it. With the gate the component keeps its cached
 /// value instead — the same "unset component" semantics the sentinel path
 /// already documents. Boundary (disclosed): this gate governs the cache
-/// read-back only, like the sentinel screening — the dispatched
-/// `PendingOp::SetBounds` still carries the raw vp conversion, and the ArkTS
-/// render layer's behavior on non-finite geometry is a device-side question
-/// outside this contract.
+/// read-back only, unlike the sentinel translation in `PendingOp::SetBounds` —
+/// the dispatched `PendingOp::SetBounds` still carries non-finite components
+/// as `Some(NaN/±inf)` through the raw vp conversion. The ability layer
+/// rejects that deterministically: `WebviewSetBoundsRequest::validate` in the
+/// Rust bridge errors on non-finite x/y and on non-finite or negative
+/// width/height, and the ArkTS `parseSetBoundsPayload` throws on the same
+/// conditions, so such a request never applies (wry only logs the error).
 fn merge_bounds_into_cache(cache: &mut Rect, incoming: Rect) {
   let (ix, iy) = position_components(incoming.position);
   // Review #29: `is_finite` screens NaN / ±inf alongside the sentinel —
@@ -950,8 +955,9 @@ impl PendingOp {
       }
       PendingOp::SetBounds(x, y, w, h) => {
         // The sentinel is wry's internal "leave unchanged" marker; never
-        // forward it to ArkTS as a real coordinate (the ability layer also
-        // screens it defensively).
+        // forward it to ArkTS as a real coordinate. The ability's `set_bounds`
+        // takes `Option<f64>` and treats `None` as untouched; it does not
+        // screen finite sentinel values itself.
         let unset = |value: f64| {
           if value == I32_MIN_SENTINEL {
             None
@@ -2277,9 +2283,13 @@ impl InnerWebView {
     // the builder default (logical origin + 200x200). The create-request
     // style write above does run `initial_bounds` through
     // `geometry_to_logical_vp` / `size_to_logical_vp` first (like the
-    // set_bounds path), so the wire carries the vp-converted request; what
-    // it does not apply is the sentinel merge screening above - the ArkTS
-    // render layer does its own sentinel skipping.
+    // set_bounds path), so the wire carries the vp-converted request. Unlike
+    // `PendingOp::SetBounds`, that style write does not translate sentinel
+    // components to `None`, and the ability's create contract does not screen
+    // sentinel values either: a direct wry caller that hands `with_bounds`
+    // sentinel components at creation would send them as real coordinates.
+    // tauri-runtime-wry never does (creation bounds are full geometry), so
+    // this is a disclosed limitation of the direct-wry surface only.
     //
     // Execution model (PR#26 review round 3): this seed merge runs
     // synchronously in the builder body, NOT as part of the spawned create
@@ -2886,14 +2896,15 @@ impl InnerWebView {
   /// request with explicit bounds renders the webview at the requested size
   /// (not inflated to the container; the style write is child-only: a MAIN
   /// create never carries bounds, even with `with_bounds`), and a runtime
-  /// `set_bounds` applies position AND size for a full request and skips
-  /// `i32::MIN` sentinel components on partial requests -- a SetSize-shaped
+  /// `set_bounds` applies position AND size for a full request and leaves
+  /// components untouched when `PendingOp::SetBounds` translates them from
+  /// `i32::MIN` sentinels to `None` on partial requests -- a SetSize-shaped
   /// partial applies size only, still flipping a natural-layout (bounds-less)
   /// webview away from container following; a SetPosition-shaped first
-  /// request (size pair = `i32::MIN` sentinel, skipped by this render layer)
-  /// leaves natural layout in place. A bounds-less webview keeps natural
-  /// layout: the wrapper renders at "100%" and follows window resizes through
-  /// container layout.
+  /// request (size pair = `i32::MIN` sentinel, translated to `None`) leaves
+  /// natural layout in place. A bounds-less webview keeps natural layout: the
+  /// wrapper renders at "100%" and follows window resizes through container
+  /// layout.
   pub fn bounds(&self) -> Result<Rect> {
     Ok(*self.bounds_cache.lock().unwrap())
   }
@@ -4196,11 +4207,12 @@ mod tests {
   }
 
   /// Gate F6 (round 2): a Physical sentinel component maps 1:1 onto the
-  /// sentinel LOGICAL value instead of being divided by vp - the ArkTS render
-  /// layer screens logical values by exact sentinel equality, and a blind
-  /// division would destroy that exact value and apply the sentinel as a real
-  /// position. Real components still convert normally, and Logical sentinels
-  /// pass through unchanged. PhysicalSize has no sentinel arm: its u32
+  /// sentinel LOGICAL value instead of being divided by vp - wry's cache
+  /// merge and `PendingOp::SetBounds` screen logical values by exact sentinel
+  /// equality (the latter translating them to `None` before the ability
+  /// call), and a blind division would destroy that exact value and apply the
+  /// sentinel as a real position. Real components still convert normally, and
+  /// Logical sentinels pass through unchanged. PhysicalSize has no sentinel arm: its u32
   /// components can never equal the negative sentinel (documented on
   /// `size_to_logical_vp`).
   /// # Brief: 1) convert Physical(i32::MIN, 100) at vp=1.9 and assert the
@@ -4708,8 +4720,9 @@ mod tests {
   /// with only real values is replaced; a full request still replaces the
   /// cache wholesale (the pre-fix behavior must survive for full writes).
   /// Gate F5 (round 2): the merge is per COMPONENT - a mixed partial applies
-  /// its real component while keeping the sentinel one, matching the ArkTS
-  /// render granularity.
+  /// its real component while keeping the sentinel one, matching the ability
+  /// `set_bounds` wire granularity (`PendingOp::SetBounds` translates sentinel
+  /// components to `None`, which leaves that component untouched).
   /// # Brief: 1) seed the cache with the builder-default placeholder 2) merge
   /// a SetSize-shaped partial (sentinel position pair) 3) assert no -2^31
   /// component, preserved position, applied size 4) merge a SetPosition-shaped
@@ -4765,9 +4778,9 @@ mod tests {
     assert_eq!(h, 240.0, "sentinel size keeps the cached value");
 
     // Gate F5 (round 2): a mixed partial updates per COMPONENT, matching the
-    // ArkTS render granularity - the sentinel x keeps the cached value while
-    // the real y of the same request is applied (the whole-axis merge would
-    // have discarded the real y).
+    // ability set_bounds wire granularity - the sentinel x keeps the cached
+    // value while the real y of the same request is applied (the whole-axis
+    // merge would have discarded the real y).
     merge_bounds_into_cache(
       &mut cache,
       Rect {
