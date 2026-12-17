@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use super::WebViewAttributes;
@@ -27,43 +27,184 @@ pub use openharmony_ability_plugin_webview::WebviewBridgePlugin;
 /// Process-global app handle backing wry's synchronous bridge paths
 /// ([`refresh_url_cache_from_bridge`] and the thread classification in
 /// [`ohos_main_thread_status`]). Set once by [`set_ohos_app`].
+///
+/// The handle is process-global: the first [`set_ohos_app`] call wins and
+/// later calls are ignored. It resolves the active session through
+/// `OpenHarmonyApp::bridge()` on every call, so the same app across Ability
+/// sessions (including a re-created session in the same process) is
+/// supported; multiple distinct `OpenHarmonyApp` instances in one process
+/// are not (the first one stays bound).
 static SYNC_APP: OnceLock<OpenHarmonyApp> = OnceLock::new();
 
 /// N-API main-thread `Env` captured from the embedding runtime's NAPI init
-/// entry. `openharmony-ability` #150 removed the process-global thread-local
-/// env helper, so the runtime publishes the main-thread `Env` here for wry's
-/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]).
-static MAIN_THREAD_ENV: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
-
-/// Records the N-API main-thread `Env` for wry's synchronous bridge calls.
-/// Called once by the embedding runtime from its NAPI initialization entry.
-pub fn set_ohos_env(env: &openharmony_ability::napi_ohos::Env) {
-  MAIN_THREAD_ENV.store(env.raw() as *mut std::ffi::c_void, Ordering::Release);
+/// entry, paired with the bridge session generation it was recorded for.
+/// `openharmony-ability` #150 removed the process-global thread-local env
+/// helper, so the runtime publishes the main-thread `Env` here for wry's
+/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]). The pointer
+/// and generation live in one mutex so reading the env and validating its
+/// generation cannot interleave with a concurrent [`set_ohos_env`].
+struct MainThreadEnv {
+  raw: usize,
+  generation: u64,
 }
 
-fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
-  let raw = MAIN_THREAD_ENV.load(Ordering::Acquire);
-  if raw.is_null() {
-    None
+static MAIN_THREAD_ENV: Mutex<Option<MainThreadEnv>> = Mutex::new(None);
+
+/// Edge-trigger latch for the missing/stale-env warning in
+/// [`refresh_url_cache_from_bridge`]: warn once per failure streak and reset
+/// as soon as a usable env is seen again, so a session without a usable env
+/// does not log a warning on every `url()` call while a later failure streak
+/// still warns.
+static ENV_WARN_LATCHED: AtomicBool = AtomicBool::new(false);
+
+/// First bridge session generation claimed in a process
+/// (`openharmony-ability` initializes its session-generation counter to 1).
+/// A zero-generation env was published before any session existed and may bind
+/// only to this first session; a later live generation means at least one full
+/// session already came and went after publication, so the env is stale.
+const FIRST_SESSION_GENERATION: u64 = 1;
+
+/// Whether an env generation recorded as `stored` is usable against `live`:
+/// a non-zero stored generation is accepted only when it equals the live
+/// session's generation; a zero stored generation was recorded before any
+/// session existed, is accepted while no session exists yet (`(0, None)`,
+/// intentional so a main thread that publishes its env during NAPI init keeps
+/// it until the first bridge session starts), and binds only to the first
+/// session generation ([`FIRST_SESSION_GENERATION`]). A zero stored generation
+/// is rejected once a later session generation is live: a session has started
+/// and ended since the env was published, so the env may belong to that
+/// earlier session and must not be handed to the current one.
+fn env_matches_session(stored: &mut u64, live: Option<u64>) -> bool {
+  if *stored == 0 {
+    match live {
+      None => true,
+      Some(live) if live == FIRST_SESSION_GENERATION => {
+        *stored = live;
+        true
+      }
+      Some(_) => false,
+    }
   } else {
-    Some(openharmony_ability::napi_ohos::Env::from_raw(raw as *mut _))
+    matches!(live, Some(live) if live == *stored)
   }
 }
 
-/// Sets up the synchronous webview bridge used by the main-thread
-/// `cookies_for_url` / `url()` paths: registers the `ohos.webview-sync` Rust
-/// plugin on the app and caches the app handle for later sync calls. Call once
+#[cfg(test)]
+mod env_session_tests {
+  use super::env_matches_session;
+
+  #[test]
+  fn env_matches_session_binds_zero_generation_only_to_first_session() {
+    let mut stored = 0;
+    assert!(env_matches_session(&mut stored, None));
+    assert_eq!(stored, 0);
+
+    // Binding to the first (and only valid) session generation succeeds.
+    let mut stored = 0;
+    assert!(env_matches_session(&mut stored, Some(1)));
+    assert_eq!(stored, 1);
+    assert!(env_matches_session(&mut stored, Some(1)));
+    assert!(!env_matches_session(&mut stored, Some(2)));
+    assert!(!env_matches_session(&mut stored, None));
+
+    // A later generation means an earlier session already ended after the env
+    // was published: the zero-generation env stays unbound and is rejected.
+    let mut stored = 0;
+    assert!(!env_matches_session(&mut stored, Some(5)));
+    assert_eq!(stored, 0);
+    assert!(env_matches_session(&mut stored, None));
+  }
+
+  #[test]
+  fn env_matches_session_rejects_mismatched_generation() {
+    let mut stored = 5;
+    assert!(env_matches_session(&mut stored, Some(5)));
+    assert_eq!(stored, 5);
+    assert!(!env_matches_session(&mut stored, Some(9)));
+    assert!(!env_matches_session(&mut stored, None));
+    assert_eq!(stored, 5);
+  }
+}
+
+/// Records the N-API main-thread `Env` for wry's synchronous bridge calls
+/// (`url()` refresh through the main-thread sync bridge) and binds it to the
+/// currently active bridge session generation (0 when no session exists yet;
+/// a zero-generation env then binds only to the first session that appears,
+/// never to a later one).
+///
+/// Call this from the embedding runtime's NAPI initialization entry on every
+/// session start, AFTER the bridge session for that Ability has begun (the
+/// session generation is assigned by `begin_bridge_session`; an embedder that
+/// publishes its env earlier while a later session is starting would stamp it
+/// with generation 0, which only binds to the first session). An `Env`
+/// belongs to one Ability session, and
+/// [`main_thread_env`] rejects a stored env whose non-zero generation no
+/// longer matches the active session, as well as a zero-generation env once a
+/// session after the first is live (a session ended between publication and
+/// use, so the pointer may belong to that earlier session). An env recorded
+/// before any session exists is accepted while no session exists yet and binds
+/// to the first session (`generation == 1`). Without a valid env, `url()` on
+/// the main thread logs a one-shot warning per failure streak and returns its
+/// cached value instead of refreshing through the bridge. The env is
+/// process-global (one app per process, matching [`set_ohos_app`]).
+pub fn set_ohos_env(env: &openharmony_ability::napi_ohos::Env) {
+  let raw = env.raw() as usize;
+  let mut slot = MAIN_THREAD_ENV
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let generation = live_bridge_generation().unwrap_or(0);
+  *slot = Some(MainThreadEnv { raw, generation });
+  // A fresh env ends any earlier missing/stale-env failure streak, even if no
+  // `url()` refresh observes it before the next failure.
+  ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
+}
+
+/// Generation of the currently active bridge session, if any.
+fn live_bridge_generation() -> Option<u64> {
+  SYNC_APP
+    .get()
+    .and_then(|app| app.bridge().ok())
+    .map(|bridge| bridge.session_generation())
+}
+
+/// Returns the stored main-thread `Env` only when it belongs to the live
+/// bridge session: the N-API `Env` is per Ability session, so a pointer from
+/// a previous session must not be handed to the current bridge. A stored
+/// generation of 0 (recorded before any session existed) is returned and
+/// lazily bound to the live session; see [`env_matches_session`].
+fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
+  let mut slot = MAIN_THREAD_ENV
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let entry = slot.as_mut()?;
+  let live = live_bridge_generation();
+  if !env_matches_session(&mut entry.generation, live) || entry.raw == 0 {
+    return None;
+  }
+  Some(openharmony_ability::napi_ohos::Env::from_raw(
+    entry.raw as *mut _,
+  ))
+}
+
+/// Sets up the synchronous webview bridge used by the main-thread `url()`
+/// path: registers the `ohos.webview-sync` Rust plugin on the app and caches
+/// the app handle for later sync calls and thread classification. Call once
 /// during OHOS app setup — mirrors `tray_icon::set_ohos_app`.
 ///
 /// The ArkTS counterpart (`WebviewSyncPlugin`) must be present in the host
 /// Ability's `bridgePlugins` list; without it a main-thread URL read fails with
 /// an explicit bridge error, which [`refresh_url_cache_from_bridge`] logs and
-/// absorbs (the cached URL is kept). Cookie reads do not go through the bridge
-/// any more — they use the native ArkWeb `CookieManager` directly — but the app
-/// handle is also what tells wry whether the caller runs on the main thread.
+/// absorbs (the cached URL is kept). Cookie reads use the native ArkWeb
+/// `CookieManager` directly rather than the bridge. The app handle is also what
+/// tells wry whether the caller runs on the main thread.
 ///
-/// Calling this twice is harmless: the first call owns the handle and the
-/// registration.
+/// Also call [`set_ohos_env`] from the NAPI initialization entry so the
+/// main-thread sync `url()` refresh can reach the bridge.
+///
+/// Process-global handle: calling this twice is harmless but the first call
+/// wins and later calls keep the first app handle. Because the handle
+/// resolves the active bridge session on each use, new Ability sessions of
+/// the same app work without re-calling this.
 pub fn set_ohos_app(app: OpenHarmonyApp) {
   if SYNC_APP.set(app.clone()).is_err() {
     log::debug!("[wry] set_ohos_app called twice; keeping the first app handle");
@@ -342,7 +483,8 @@ enum MainThreadStatus {
 /// first-construction heuristic (a direct-wry embedder may build the first
 /// webview on a worker; the old heuristic then misrecorded that thread as main
 /// forever). Without an app handle or an active session the answer is
-/// `Uninitialized`: the render entry has not run, so no sync call is safe.
+/// `Uninitialized`: [`set_ohos_app`] has not been called or the app has no
+/// active bridge session, so no sync call is safe.
 fn ohos_main_thread_status() -> MainThreadStatus {
   let Some(app) = SYNC_APP.get() else {
     return MainThreadStatus::Uninitialized;
@@ -359,8 +501,9 @@ fn ohos_main_thread_status() -> MainThreadStatus {
 /// main thread -- the MainThreadSync bridge contract (`with_main_thread_bridge`
 /// is a re-entrant direct call, so there is no timeout construct on this path
 /// at all: zero recv_timeout, zero block_on). Any failure -- sync app not
-/// registered, main-thread Env gone, bridge error -- keeps the cached value
-/// with a debug log: `url()` never fails just because the sync bridge does.
+/// registered, main-thread Env missing or belonging to a previous session
+/// (logged as a warning), bridge error -- keeps the cached value: `url()`
+/// never fails just because the sync bridge does.
 fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
   let Some(app) = SYNC_APP.get() else {
     log::debug!("[wry] url(): sync bridge app not set, keeping cached url");
@@ -370,11 +513,24 @@ fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
   // publishes it via [`set_ohos_env`], and we only reach this path on the
   // main thread (`ohos_main_thread_status` proved it).
   let Some(env) = main_thread_env() else {
-    log::debug!("[wry] url(): main-thread N-API env not recorded, keeping cached url");
+    if !ENV_WARN_LATCHED.swap(true, Ordering::Relaxed) {
+      log::warn!(
+        "[wry] url(): main-thread N-API Env missing or from a previous session (call wry::set_ohos_env from the NAPI init entry on every session start); keeping cached url"
+      );
+    } else {
+      log::debug!(
+        "[wry] url(): main-thread N-API Env still missing or stale, keeping cached url"
+      );
+    }
     return;
   };
+  // The env is usable again, so any later missing/stale-env failure is a new
+  // streak and should warn once more.
+  ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
   match app.get_url_sync(&env, webview_id) {
-    Ok(url) => *cache.lock().unwrap() = url,
+    Ok(url) => {
+      *cache.lock().unwrap() = url;
+    }
     Err(e) => log::debug!("[wry] url(): main-thread sync bridge failed, keeping cached url: {e}"),
   }
 }
@@ -384,14 +540,15 @@ fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
 ///
 /// 1. **Main** -- the async bridge is unusable on the main thread (its TSFN
 ///    response needs this very thread to pump), so the URL is refreshed
-///    synchronously through the dedicated `ohos.webview-url` MainThreadSync
-///    plugin and written back to the cache. This closes the stale-cache gap
+///    synchronously through the `ohos.webview-sync` MainThreadSync plugin and
+///    written back to the cache. This closes the stale-cache gap
 ///    after SPA pushState navigation, which the page-begin/end event cache
 ///    never observes.
 /// 2. **Worker** -- zero bridge traffic: return the cache (prefilled with the
 ///    initial URL at creation, updated by page events).
-/// 3. **Uninitialized** (no bridge session yet) -- thread classification is
-///    impossible, so no bridge call is safe either way: return the cache.
+/// 3. **Uninitialized** (no app handle or no active bridge session) -- thread
+///    classification is impossible, so no bridge call is safe either way:
+///    return the cache.
 ///
 /// No path blocks: the only bridge touch is the re-entrant MainThreadSync
 /// direct call on the main thread.
@@ -792,7 +949,20 @@ impl PendingOp {
         }
       }
       PendingOp::SetBounds(x, y, w, h) => {
-        if let Err(e) = handle.set_bounds(Some(x), Some(y), Some(w), Some(h)).await {
+        // The sentinel is wry's internal "leave unchanged" marker; never
+        // forward it to ArkTS as a real coordinate (the ability layer also
+        // screens it defensively).
+        let unset = |value: f64| {
+          if value == I32_MIN_SENTINEL {
+            None
+          } else {
+            Some(value)
+          }
+        };
+        if let Err(e) = handle
+          .set_bounds(unset(x), unset(y), unset(w), unset(h))
+          .await
+        {
           log::warn!("[wry] pending set_bounds failed: {}", e);
         }
       }
@@ -1005,9 +1175,9 @@ pub(crate) struct InnerWebView {
   /// setters only (`zoom` / `zoomIn` ×1.25 / `zoomOut` ×0.8) — so the
   /// current level has to be tracked cache-on-set. Drift disclosure (the
   /// same class the 2026-11-12 model had): ArkWeb-native zoom paths outside
-  /// wry — pinch gestures (the engine's Ctrl+=/- accelerators are pinned off
-  /// at webview build on API 22+, where `zoomControlAccess` exists) —
-  /// change the actual level without touching this model, so a programmatic
+  /// wry — pinch gestures, and on APIs below 22 the engine's Ctrl+=/-
+  /// accelerators (API 22+ pins them off) — change the actual level without
+  /// touching this model, so a programmatic
   /// zoom issued after a native zoom computes its factor against a stale
   /// baseline. A dispatch failure never writes the model (the op never
   /// entered the queue — review W29R-8 removed the rollback window), but
@@ -1406,9 +1576,14 @@ impl InnerWebView {
     let use_https = pl_attrs.use_https;
     let drag_drop_overlay = pl_attrs.drag_drop_overlay;
     let fullscreen_changed_handler = pl_attrs.fullscreen_changed_handler;
-    if pl_attrs.bridge_runtime.is_none() {
-      return Err(Error::OpenHarmonyInitError(
+    let bridge_runtime = pl_attrs.bridge_runtime.ok_or_else(|| {
+      Error::OpenHarmonyInitError(
         "BridgeRuntime not provided — call with_bridge_runtime() on the builder".into(),
+      )
+    })?;
+    if bridge_runtime.is_closed() {
+      return Err(Error::OpenHarmonyInitError(
+        "BridgeRuntime is closed — obtain a fresh runtime from the active session".into(),
       ));
     }
 
@@ -1419,15 +1594,24 @@ impl InnerWebView {
       custom_protocols.len()
     );
 
-    // The bridge session's WebviewClient is resolved through the app handle
-    // and the session-registered WebviewBridgePlugin (ability #150 removed the
-    // free bridge_runtime constructor).
+    // Build the client from the runtime supplied on the builder and the
+    // plugin instance registered on the active session (ability #150 scopes
+    // plugin state per session). SYNC_APP only locates the app handle for
+    // plugin lookup and the later sync paths.
     let app = SYNC_APP.get().ok_or_else(|| {
       Error::OpenHarmonyInitError(
         "OHOS app not initialized — call wry::set_ohos_app before building a webview".into(),
       )
     })?;
-    let client = WebviewClient::new(app)
+    let webview_plugin = app
+      .registered_plugin::<WebviewBridgePlugin>()
+      .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?
+      .ok_or_else(|| {
+        Error::OpenHarmonyInitError(
+          "WebView plugin is not registered on the active bridge session".into(),
+        )
+      })?;
+    let client = WebviewClient::from_plugin(bridge_runtime, &webview_plugin)
       .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?;
     let runtime = BridgeExecutor::new();
 
@@ -1449,24 +1633,13 @@ impl InnerWebView {
       callbacks_builder = callbacks_builder.on_navigation_request(move |req| !(handler.0)(req.url));
     }
 
-    // Close-window requests (review #6): deliberately NOT registered. The
-    // shared builder does expose `on_close_window`, but from ArkWeb that Rust
-    // callback is unreachable: the plugin's `handleLoadIntercept` consumes
-    // `http://close-window.invalid` navigations before the generic
-    // `onNavigationRequest` bridge call — the only path that fires the Rust
-    // close-window routing — so a wry-side registration would be a dead
-    // closure whose only observable effect is flipping the create-time
-    // `navigationIntercept` flag (an extra synchronous bridge round trip per
-    // navigation, zero behavior change). What actually works is ArkTS-side:
-    // webviews bound to an OS sub-window (`window_id > 0`, see
-    // `WebViewBuilderExtOhos::with_window_id`) get the plugin's close-window
-    // handler, which notifies the runtime close flow (a vetoable
-    // CloseRequested). For `window_id = 0` webviews the navigation is
-    // intercepted and swallowed with no effect; surfacing a close request to
-    // wry consumers would need both a plugin-side handler for windowless
-    // webviews and a cross-platform `WebViewAttributes` field wry does not
-    // have (webview2's unconditional `window.close` → `DestroyWindow` parity
-    // is therefore not reachable on this backend). Disclosed, not fixed here.
+    // No page-close callback is registered: wry has no cross-platform
+    // `window.close` handler field, the OpenHarmony webview plugin no longer
+    // intercepts a close convention URL, and wry does not register the
+    // plugin's `windowExit` callback. Embedding runtimes that want a
+    // page-triggered close implement it themselves, for example by routing a
+    // convention URL inside `with_navigation_handler` into their vetoable
+    // close workflow.
 
     // Title change handler
     if let Some(document_title_changed_handler) = document_title_changed_handler {
@@ -1478,8 +1651,8 @@ impl InnerWebView {
 
     // Scale-change diagnostic (debug builds only, review #13): ArkWeb's
     // `onScaleChange` fires for every zoom change source — programmatic
-    // `zoom()`, pinch (the engine's Ctrl+=/- combo zoom is pinned off at
-    // webview build on API 22+) — and is the ONLY observable
+    // `zoom()`, pinch, and (on APIs below 22) the engine's Ctrl+=/- combo
+    // zoom — and is the ONLY observable
     // of the webview's actual zoom level: ArkWeb exposes no zoom getter,
     // and `zoom()` applies a deterministic multiplicative factor whose
     // landing level depends on the current scale (see
@@ -1881,9 +2054,9 @@ impl InnerWebView {
         // (`WebviewCreateRequest.incognito`), not on the style: the ArkTS
         // receiver passes `incognitoMode: true` as a `Web({...})` constructor
         // option (`WebOptions.incognitoMode`, d.ts first doc block @since 11)
-        // and carries the flag to the cookie sync bridge as its third
-        // parameter. Setting it only when requested keeps the default `false`
-        // payload byte-identical to the pre-#188 wire.
+        // and the Rust handle keeps the flag for native CookieManager reads.
+        // Setting it only when requested keeps the default `false` payload
+        // byte-identical to the pre-#188 wire.
         ..Default::default()
       })
       .initialization_scripts(merged_scripts)

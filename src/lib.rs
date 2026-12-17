@@ -620,27 +620,18 @@ struct WebViewAttributes<'a> {
   /// ## Platform-specific
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
-  /// - **OHOS**: only controls whether the accelerator matcher consumes
-  ///   Ctrl+/-/0 before the page sees them. ArkWeb's own Ctrl combo zoom is
-  ///   pinned off at webview build (`zoomControlAccess(false)` in
-  ///   `openharmony-ability`), so unblocked keys do not zoom the engine;
-  ///   with the flag on, the page-level handler injected by the embedding
-  ///   framework (in tauri, `zoom-hotkey.js`; injected on OHOS desktop only)
-  ///   performs the zoom through `set_webview_zoom`, including the Ctrl+0
-  ///   reset. `true` therefore only lets the key events reach the page; on
-  ///   OHOS mobile nothing executes the zoom (`set_webview_zoom` is a
-  ///   desktop-only command in tauri). Pinch zoom is not gated by this flag
-  ///   on OHOS at all. The engine pin relies on the
-  ///   `zoomControlAccess` attribute (OpenHarmony API 22+); builds whose
-  ///   compatible SDK is older cannot disable it and keep the engine combo
-  ///   path (known limitation: relative engine steps can stack with the
-  ///   polyfill's absolute targets there).
-  ///
-  ///   The flag is sent for every created webview (never omitted), and the
-  ///   accelerator matcher keys on the whole window: a webview created later
-  ///   on the same window overwrites the window-level policy with its own
-  ///   flag (last-writer-wins), also changing whether the earlier webviews
-  ///   of that window still get Ctrl+/-/0.
+  /// - **OHOS**: passed through as the webview's keyboard zoom-hotkey policy.
+  ///   It controls whether the host accelerator matcher consumes Ctrl+/-/0
+  ///   before the page sees them. ArkWeb's own Ctrl combo zoom is pinned off
+  ///   on API 22+ for every webview built through wry's builder
+  ///   (`zoomControlAccess(false)`), so letting the keys reach a page that
+  ///   also runs a page-level handler does not stack engine zoom with that
+  ///   handler's zoom; APIs below 22 keep the engine path (known limitation).
+  ///   Pinch zoom is not gated by
+  ///   this flag on OHOS. The flag is sent for every created webview (never
+  ///   omitted), and the accelerator matcher keys on the whole window: a
+  ///   webview created later on the same window overwrites the window-level
+  ///   policy with its own flag (last-writer-wins).
   pub zoom_hotkeys_enabled: bool,
 
   /// Whether load the provided html string to [`WebView`].
@@ -1406,15 +1397,12 @@ impl<'a> WebViewBuilder<'a> {
   ///
   /// - **OHOS**: gestures are never gated (no WebView2-style best-effort
   ///   limitation); the flag only controls whether the accelerator matcher
-  ///   consumes Ctrl+/-/0. ArkWeb's own Ctrl combo zoom is pinned off at
-  ///   webview build (`zoomControlAccess(false)`, API 22+; older APIs keep
-  ///   the engine path), so with the flag on the
-  ///   page-level handler injected by the embedding framework (in tauri,
-  ///   `zoom-hotkey.js`; OHOS desktop only — `set_webview_zoom` is not
-  ///   registered on OHOS mobile, where the keys are let through but nothing
-  ///   zooms) performs the zoom through `set_webview_zoom`, including the
-  ///   Ctrl+0 reset; with it off the matcher consumes the combos and the
-  ///   page sees nothing.
+  ///   consumes Ctrl+/-/0. With the flag on the key events reach the page,
+  ///   where a host-provided page handler may zoom; with it off the matcher
+  ///   consumes the combos and the page sees nothing. ArkWeb's own combo
+  ///   zoom is pinned off on API 22+ for every webview built through wry's
+  ///   builder; older APIs keep the engine path and may stack it on top of a
+  ///   page-side handler.
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   pub fn with_hotkeys_zoom(mut self, zoom: bool) -> Self {
@@ -2142,17 +2130,13 @@ pub trait WebViewBuilderExtOhos {
   ///
   /// ## Platform-specific
   ///
-  /// - **OpenHarmony:** wry has no close-request handler field of its own,
-  ///   but a page's `window.close()` IS observed for webviews bound to an
-  ///   OS window with a close chain — ArkWeb's `onWindowExit` and the
-  ///   `http://close-window.invalid` navigation convention both route into
-  ///   the plugin's notify-only close path, which the embedding runtime's
-  ///   close chain drains into a vetoable `CloseRequested` (the
-  ///   unvetoed leg then performs the physical destroy). For webviews
-  ///   created without a window id (`0`) neither route exists: the
-  ///   `close-window.invalid` navigation is intercepted and swallowed, and
-  ///   `window.close()` is a no-op (the bootstrap main window is
-  ///   system-managed).
+  /// - **OpenHarmony:** identifies the OS-level window hosting the webview
+  ///   (`0` = component/main window, `> 0` = a WindowManager-managed window)
+  ///   so the ArkTS layer mounts the webview into that window's component
+  ///   tree. wry has no page-close callback of its own; closing a borderless
+  ///   window is the embedding runtime's responsibility (for example a
+  ///   navigation handler can route a close convention URL into the
+  ///   runtime's close workflow).
   fn with_window_id(self, window_id: i64) -> Self;
 
   /// Enables HTTPS scheme for custom protocols.
@@ -2184,9 +2168,13 @@ pub trait WebViewBuilderExtOhos {
   /// receives drag events and forwards them to drag_drop_handler.
   fn with_drag_drop_overlay(self, enabled: bool) -> Self;
 
-  /// Provides the `BridgeRuntime` for constructing the bridge-based webview client.
-  /// Must be called before `build()`. The runtime is obtained from
-  /// `tao::platform::ohos::WindowExtOpenHarmony::bridge_runtime()`.
+  /// Provides the live `BridgeRuntime` used to construct the bridge-based
+  /// webview client. Must be called before `build()`. The runtime is obtained
+  /// from the embedding runtime's active ability session (for example tao's
+  /// `WindowExtOpenHarmony::bridge_runtime()`). `build()` also requires
+  /// [`set_ohos_app`] to have been called and the active session to have the
+  /// webview bridge plugin registered; it constructs the client from this
+  /// runtime and that session's plugin instance.
   fn with_bridge_runtime(self, runtime: openharmony_ability::BridgeRuntime) -> Self;
 
   /// Registers a callback fired when the page enters or exits element fullscreen
@@ -2493,8 +2481,8 @@ impl WebView {
   ///   precheck. ArkWeb itself can reject the call when the Web component's
   ///   `zoomAccess` is off (the plugin pins it on at webview build). Drift
   ///   (disclosed): pinch gestures change the actual level without updating
-  ///   wry's model (the engine's Ctrl+=/- combo zoom is pinned off at
-  ///   webview build, so it no longer drifts), and an ASYNC `set_zoom` failure
+  ///   wry's model, and so does the engine's Ctrl+=/- combo zoom on APIs below
+  ///   22 (API 22+ pins it off), and an ASYNC `set_zoom` failure
   ///   (logged at `warn`) likewise leaves the model optimistic after it
   ///   was advanced on dispatch, so a programmatic zoom issued after
   ///   either computes its factor against a stale baseline. The applied
