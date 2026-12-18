@@ -37,153 +37,64 @@ pub use openharmony_ability_plugin_webview::WebviewBridgePlugin;
 static SYNC_APP: OnceLock<OpenHarmonyApp> = OnceLock::new();
 
 /// N-API main-thread `Env` captured from the embedding runtime's NAPI init
-/// entry, paired with the bridge session generation it was recorded for.
-/// `openharmony-ability` #150 removed the process-global thread-local env
-/// helper, so the runtime publishes the main-thread `Env` here for wry's
-/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]). The pointer
-/// and generation live in one mutex so reading the env and validating its
-/// generation cannot interleave with a concurrent [`set_ohos_env`].
-struct MainThreadEnv {
-  raw: usize,
-  generation: u64,
-}
+/// entry. `openharmony-ability` #150 removed the process-global thread-local
+/// env helper, so the runtime publishes the main-thread `Env` here for wry's
+/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]).
+///
+/// The pointer is deliberately not tied to a bridge session generation: the
+/// ArkTS module runtime keeps the same N-API `Env` across Ability sessions in
+/// one process, and `openharmony-ability` itself validates the env on every
+/// main-thread sync call (`BridgeRuntime::with_main_thread_bridge` rejects an
+/// env whose raw pointer differs from the live endpoint's `owner_env`), so a
+/// pointer from a foreign env fails the bridge call instead of reaching the
+/// wrong session. The last [`set_ohos_env`] call wins.
+static MAIN_THREAD_ENV: Mutex<Option<usize>> = Mutex::new(None);
 
-static MAIN_THREAD_ENV: Mutex<Option<MainThreadEnv>> = Mutex::new(None);
-
-/// Edge-trigger latch for the missing/stale-env warning in
+/// Edge-trigger latch for the missing-env warning in
 /// [`refresh_url_cache_from_bridge`]: warn once per failure streak and reset
-/// as soon as a usable env is seen again, so a session without a usable env
-/// does not log a warning on every `url()` call while a later failure streak
-/// still warns.
+/// as soon as an env is available again, so a runtime that never publishes an
+/// env does not log a warning on every `url()` call while a later failure
+/// streak still warns.
 static ENV_WARN_LATCHED: AtomicBool = AtomicBool::new(false);
 
-/// First bridge session generation claimed in a process
-/// (`openharmony-ability` initializes its session-generation counter to 1).
-/// A zero-generation env was published before any session existed and may bind
-/// only to this first session; a later live generation means at least one full
-/// session already came and went after publication, so the env is stale.
-const FIRST_SESSION_GENERATION: u64 = 1;
-
-/// Whether an env generation recorded as `stored` is usable against `live`:
-/// a non-zero stored generation is accepted only when it equals the live
-/// session's generation; a zero stored generation was recorded before any
-/// session existed, is accepted while no session exists yet (`(0, None)`,
-/// intentional so a main thread that publishes its env during NAPI init keeps
-/// it until the first bridge session starts), and binds only to the first
-/// session generation ([`FIRST_SESSION_GENERATION`]). A zero stored generation
-/// is rejected once a later session generation is live: a session has started
-/// and ended since the env was published, so the env may belong to that
-/// earlier session and must not be handed to the current one.
-fn env_matches_session(stored: &mut u64, live: Option<u64>) -> bool {
-  if *stored == 0 {
-    match live {
-      None => true,
-      Some(live) if live == FIRST_SESSION_GENERATION => {
-        *stored = live;
-        true
-      }
-      Some(_) => false,
-    }
-  } else {
-    matches!(live, Some(live) if live == *stored)
-  }
-}
-
-#[cfg(test)]
-mod env_session_tests {
-  use super::env_matches_session;
-
-  #[test]
-  fn env_matches_session_binds_zero_generation_only_to_first_session() {
-    let mut stored = 0;
-    assert!(env_matches_session(&mut stored, None));
-    assert_eq!(stored, 0);
-
-    // Binding to the first (and only valid) session generation succeeds.
-    let mut stored = 0;
-    assert!(env_matches_session(&mut stored, Some(1)));
-    assert_eq!(stored, 1);
-    assert!(env_matches_session(&mut stored, Some(1)));
-    assert!(!env_matches_session(&mut stored, Some(2)));
-    assert!(!env_matches_session(&mut stored, None));
-
-    // A later generation means an earlier session already ended after the env
-    // was published: the zero-generation env stays unbound and is rejected.
-    let mut stored = 0;
-    assert!(!env_matches_session(&mut stored, Some(5)));
-    assert_eq!(stored, 0);
-    assert!(env_matches_session(&mut stored, None));
-  }
-
-  #[test]
-  fn env_matches_session_rejects_mismatched_generation() {
-    let mut stored = 5;
-    assert!(env_matches_session(&mut stored, Some(5)));
-    assert_eq!(stored, 5);
-    assert!(!env_matches_session(&mut stored, Some(9)));
-    assert!(!env_matches_session(&mut stored, None));
-    assert_eq!(stored, 5);
-  }
-}
-
 /// Records the N-API main-thread `Env` for wry's synchronous bridge calls
-/// (`url()` refresh through the main-thread sync bridge) and binds it to the
-/// currently active bridge session generation (0 when no session exists yet;
-/// a zero-generation env then binds only to the first session that appears,
-/// never to a later one).
+/// (`url()` refresh through the main-thread sync bridge).
 ///
-/// Call this from the embedding runtime's NAPI initialization entry on every
-/// session start, AFTER the bridge session for that Ability has begun (the
-/// session generation is assigned by `begin_bridge_session`; an embedder that
-/// publishes its env earlier while a later session is starting would stamp it
-/// with generation 0, which only binds to the first session). An `Env`
-/// belongs to one Ability session, and
-/// [`main_thread_env`] rejects a stored env whose non-zero generation no
-/// longer matches the active session, as well as a zero-generation env once a
-/// session after the first is live (a session ended between publication and
-/// use, so the pointer may belong to that earlier session). An env recorded
-/// before any session exists is accepted while no session exists yet and binds
-/// to the first session (`generation == 1`). Without a valid env, `url()` on
-/// the main thread logs a one-shot warning per failure streak and returns its
-/// cached value instead of refreshing through the bridge. The env is
-/// process-global (one app per process, matching [`set_ohos_app`]).
+/// Call this from the embedding runtime's NAPI initialization entry. There is
+/// no per-session ordering requirement and no need to re-publish on a rebuilt
+/// Ability session: the ArkTS module runtime reuses the same N-API `Env` for
+/// every session in the process, and `openharmony-ability`'s
+/// `BridgeRuntime::with_main_thread_bridge` checks the supplied env's raw
+/// pointer against the live session endpoint's `owner_env` on each call (a
+/// foreign pointer is rejected with an explicit error). Calling
+/// `set_ohos_env` again simply replaces the stored pointer. Without a
+/// published env, `url()` on the main thread logs a one-shot warning per
+/// failure streak and returns its cached value instead of refreshing through
+/// the bridge. The env is process-global (one app per process, matching
+/// [`set_ohos_app`]).
 pub fn set_ohos_env(env: &openharmony_ability::napi_ohos::Env) {
   let raw = env.raw() as usize;
   let mut slot = MAIN_THREAD_ENV
     .lock()
     .unwrap_or_else(|poisoned| poisoned.into_inner());
-  let generation = live_bridge_generation().unwrap_or(0);
-  *slot = Some(MainThreadEnv { raw, generation });
-  // A fresh env ends any earlier missing/stale-env failure streak, even if no
+  *slot = Some(raw);
+  // A fresh env ends any earlier missing-env failure streak, even if no
   // `url()` refresh observes it before the next failure.
   ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
 }
 
-/// Generation of the currently active bridge session, if any.
-fn live_bridge_generation() -> Option<u64> {
-  SYNC_APP
-    .get()
-    .and_then(|app| app.bridge().ok())
-    .map(|bridge| bridge.session_generation())
-}
-
-/// Returns the stored main-thread `Env` only when it belongs to the live
-/// bridge session: the N-API `Env` is per Ability session, so a pointer from
-/// a previous session must not be handed to the current bridge. A stored
-/// generation of 0 (recorded before any session existed) is returned and
-/// lazily bound to the live session; see [`env_matches_session`].
+/// Returns the published main-thread `Env`, if any. Whether the pointer
+/// belongs to the live bridge session is validated by the ability's
+/// `BridgeRuntime::with_main_thread_bridge` on the sync call itself.
 fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
-  let mut slot = MAIN_THREAD_ENV
+  let slot = MAIN_THREAD_ENV
     .lock()
     .unwrap_or_else(|poisoned| poisoned.into_inner());
-  let entry = slot.as_mut()?;
-  let live = live_bridge_generation();
-  if !env_matches_session(&mut entry.generation, live) || entry.raw == 0 {
+  let raw = (*slot)?;
+  if raw == 0 {
     return None;
   }
-  Some(openharmony_ability::napi_ohos::Env::from_raw(
-    entry.raw as *mut _,
-  ))
+  Some(openharmony_ability::napi_ohos::Env::from_raw(raw as *mut _))
 }
 
 /// Sets up the synchronous webview bridge used by the main-thread `url()`
@@ -191,12 +102,18 @@ fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
 /// the app handle for later sync calls and thread classification. Call once
 /// during OHOS app setup — mirrors `tray_icon::set_ohos_app`.
 ///
-/// The ArkTS counterpart (`WebviewSyncPlugin`) must be present in the host
-/// Ability's `bridgePlugins` list; without it a main-thread URL read fails with
-/// an explicit bridge error, which [`refresh_url_cache_from_bridge`] logs and
-/// absorbs (the cached URL is kept). Cookie reads use the native ArkWeb
-/// `CookieManager` directly rather than the bridge. The app handle is also what
-/// tells wry whether the caller runs on the main thread.
+/// The ArkTS counterpart (`WebviewSyncPlugin`) MUST be present in the host
+/// Ability's `bridgePlugins` list before the Ability session initializes.
+/// `set_ohos_app` registers the `ohos.webview-sync` Rust plugin
+/// unconditionally; when the host does not declare the matching ArkTS
+/// factory, `BridgePluginManager.configure` throws ("Rust bridge plugin
+/// 'ohos.webview-sync' has no matching ArkTS factory in
+/// NativeAbility.bridgePlugins"), which turns into a failure of the whole
+/// Ability session initialization — not merely a later URL read. Embedders
+/// upgrading from the old `WebviewCookiePlugin` / `ohos.webview-url` sync
+/// plugin must add `WebviewSyncPlugin` to `bridgePlugins`. Cookie reads use
+/// the native ArkWeb `CookieManager` directly rather than the bridge. The app
+/// handle is also what tells wry whether the caller runs on the main thread.
 ///
 /// Also call [`set_ohos_env`] from the NAPI initialization entry so the
 /// main-thread sync `url()` refresh can reach the bridge.
@@ -506,9 +423,9 @@ fn ohos_main_thread_status() -> MainThreadStatus {
 /// main thread -- the MainThreadSync bridge contract (`with_main_thread_bridge`
 /// is a re-entrant direct call, so there is no timeout construct on this path
 /// at all: zero recv_timeout, zero block_on). Any failure -- sync app not
-/// registered, main-thread Env missing or belonging to a previous session
-/// (logged as a warning), bridge error -- keeps the cached value: `url()`
-/// never fails just because the sync bridge does.
+/// registered, main-thread Env missing (logged as a warning), bridge error
+/// (including the ability's `owner_env` rejection of a foreign env) -- keeps
+/// the cached value: `url()` never fails just because the sync bridge does.
 fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
   let Some(app) = SYNC_APP.get() else {
     log::debug!("[wry] url(): sync bridge app not set, keeping cached url");
@@ -520,16 +437,16 @@ fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
   let Some(env) = main_thread_env() else {
     if !ENV_WARN_LATCHED.swap(true, Ordering::Relaxed) {
       log::warn!(
-        "[wry] url(): main-thread N-API Env missing or from a previous session (call wry::set_ohos_env from the NAPI init entry on every session start); keeping cached url"
+        "[wry] url(): main-thread N-API Env missing (call wry::set_ohos_env from the NAPI init entry); keeping cached url"
       );
     } else {
       log::debug!(
-        "[wry] url(): main-thread N-API Env still missing or stale, keeping cached url"
+        "[wry] url(): main-thread N-API Env still missing, keeping cached url"
       );
     }
     return;
   };
-  // The env is usable again, so any later missing/stale-env failure is a new
+  // An env is available again, so any later missing-env failure is a new
   // streak and should warn once more.
   ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
   match app.get_url_sync(&env, webview_id) {
@@ -777,69 +694,148 @@ enum PendingOp {
 
 /// Settle window for the orphaned print-temp sweep below, in seconds past
 /// the failed step (or completed `PendingOp::Print`) that scheduled it. The
-/// ArkTS `create-pdf` operation is NOT cancelled by the bridge timeout (JS
-/// has no cooperative cancellation), and it writes `${path}.tmp.<ts>.<seq>`
-/// then commits with `renameSync(tempPath, path)` — so a late commit RE-CREATES
-/// `path` after an immediate delete and the sweep must wait for the in-flight
-/// write to settle. The 60s heavy-action budget (companion
-/// `snapshot_call_options`, plugin-webview) has already elapsed when this runs
-/// only on the TIMEOUT path (180s total there); an ArkTS quick `success:false`
-/// — or a failure that surfaces before the call even runs — fires at ~t=0, so
-/// its sweep runs ~120s past the failure. 120s in both shapes leaves a
-/// generous margin for the still-running ArkTS write before the sweep.
-/// On the success path it matches the print task's own 120s pending timer:
-/// a dialog left open longer can lose the temp file before the spooler
-/// reads it — accepted, as the dialog normally closes (print/cancel) well
-/// inside the window.
+/// Failure-path sweep delay for the `wry_print_*.pdf` temp file created by
+/// `InnerWebView::print`. Used only when the print flow ends without a dialog
+/// / print job (`create-pdf` or `print` call failed, so no print-state event
+/// will ever arrive). The ArkTS `create-pdf` operation is NOT cancelled by the
+/// bridge timeout (JS has no cooperative cancellation), and it writes
+/// `${path}.tmp.<ts>.<seq>` then commits with `renameSync(tempPath, path)` —
+/// so a late commit RE-CREATES `path` after an immediate delete and the sweep
+/// must wait for the in-flight write to settle. The 60s heavy-action budget
+/// (companion `snapshot_call_options`, plugin-webview) has already elapsed
+/// when this runs only on the TIMEOUT path (180s total there); an ArkTS quick
+/// `success:false` — or a failure that surfaces before the call even runs —
+/// fires at ~t=0, so its sweep runs ~120s past the failure. 120s in both
+/// shapes leaves a generous margin for the still-running ArkTS write before
+/// the sweep.
 const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
 
-/// Review #41: best-effort delayed sweep for the `wry_print_*.pdf` temp file
-/// created by `InnerWebView::print`. Runs for every `PendingOp::Print`
+/// Backstop delay for a successful print: after `print` returns the dialog is
+/// open and the temp PDF must remain readable until the OS print job reports
+/// a terminal state, which the print-state callback handles. This sweep only
+/// covers a lost terminal event (for example a session torn down while the
+/// dialog is open, whose callbacks are retired and will never fire); 30
+/// minutes is far beyond any interactive print dialog and spooler read.
+const PRINT_TEMP_BACKSTOP_DELAY_SECS: u64 = 30 * 60;
+
+/// Temp PDF paths owned by in-flight print dialogs, keyed by webview id. A
+/// path is registered before `handle.print` so that a terminal print-state
+/// event (`succeed`/`fail`/`cancel`) arriving early can still find and delete
+/// it; the registry entry is removed by the print-state callback or by the
+/// backstop sweep.
+static PRINT_TEMP_PATHS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn print_temp_paths() -> &'static Mutex<HashMap<String, String>> {
+  PRINT_TEMP_PATHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record `path` as the temp file owned by `webview_id`'s in-flight print.
+fn register_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  map.insert(webview_id.to_string(), path.to_string());
+}
+
+/// Remove the registry entry for `webview_id` when it still points at `path`.
+fn unregister_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map.get(webview_id).is_some_and(|registered| registered == path) {
+    map.remove(webview_id);
+  }
+}
+
+/// Delete the temp PDF registered for `webview_id`, if any. Called by the
+/// per-controller print-state callback when the OS print job reaches a
+/// terminal state (`succeed`/`fail`/`cancel`; `block` is not terminal).
+fn cleanup_print_temp_for_webview(webview_id: &str, state: &str) {
+  let path = {
+    let mut map = print_temp_paths()
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.remove(webview_id)
+  };
+  if let Some(path) = path {
+    log::debug!(
+      "[wry] print job for webview '{}' reached terminal state '{}'; removing temp file: {}",
+      webview_id,
+      state,
+      path
+    );
+    remove_print_temp_file(&path);
+  }
+}
+
+/// Best-effort delete of a wry-owned print temp file: NotFound is success
+/// (another cleanup got there first or the ArkTS write never happened), any
+/// other removal error is logged at debug level only.
+fn remove_print_temp_file(path: &str) {
+  match std::fs::remove_file(path) {
+    Ok(()) => {
+      log::debug!("[wry] removed print temp file: {}", path);
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => {
+      log::debug!("[wry] failed to remove print temp file '{}': {}", path, e);
+    }
+  }
+}
+
+/// Spawn a detached thread that runs `sweep` after `delay_secs`.
+fn spawn_print_temp_sweep(
+  delay_secs: u64,
+  thread_name: &'static str,
+  sweep: Box<dyn FnOnce() + Send + 'static>,
+) {
+  let spawned = std::thread::Builder::new()
+    .name(thread_name.into())
+    .spawn(move || {
+      std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+      sweep();
+    });
+  if let Err(e) = spawned {
+    log::warn!("[wry] could not spawn {}: {}", thread_name, e);
+  }
+}
+
+/// Failure-path sweep: the `create-pdf` or `print` call failed, so no print
+/// dialog / print job exists and no print-state terminal event will arrive.
+/// The delayed delete waits for a late ArkTS `create-pdf` commit (see
+/// [`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically slow ArkTS write that
+/// settles after the sweep can still recreate the file and leak it; that
+/// residual window is accepted. Runs on every failed `PendingOp::Print`
 /// outcome:
 /// - FAILED `create-pdf` (including the bridge's 60s timeout): the ArkTS op
 ///   is not cancelled by the timeout and still writes the file afterwards,
 ///   so without the sweep it stays in the sandbox forever.
 /// - FAILED `print` (review W29-13): the call can fail before the ArkTS
 ///   `printPdf` body runs, so nothing else ever touches the file.
-/// - SUCCESS: the current ability's `printPdf` treats the supplied path as
-///   caller-owned and never deletes it (the pre-#150 ArkTS `unlinkSync` is
-///   gone), so this sweep is the only cleanup of the temp file wry created.
-///
-/// Race constraint (disclosed): because a late ArkTS commit RE-CREATES the
-/// file after an earlier delete, an immediate sweep would be undone — hence
-/// the delayed sweep ([`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically
-/// slow ArkTS write that settles AFTER the sweep can still recreate the file
-/// and leak it; that residual window is accepted rather than guarded (a
-/// callback-chained cleanup would need a new bridge API). The sweep is
-/// best-effort: NotFound is success, any other removal error is logged at
-/// debug level only.
 fn schedule_print_temp_cleanup(path: &str) {
   let path = path.to_string();
-  let spawned = std::thread::Builder::new()
-    .name("wry-print-temp-cleanup".into())
-    .spawn(move || {
-      std::thread::sleep(std::time::Duration::from_secs(
-        PRINT_TEMP_CLEANUP_DELAY_SECS,
-      ));
-      match std::fs::remove_file(&path) {
-        Ok(()) => {
-          log::debug!("[wry] removed orphaned print temp file: {}", path);
-        }
-        // The ArkTS op failed without writing anything (or another sweep got
-        // there first) — nothing to clean.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-          log::debug!(
-            "[wry] failed to remove orphaned print temp file '{}': {}",
-            path,
-            e
-          );
-        }
-      }
-    });
-  if let Err(e) = spawned {
-    log::warn!("[wry] could not spawn the print temp cleanup sweep: {}", e);
-  }
+  spawn_print_temp_sweep(
+    PRINT_TEMP_CLEANUP_DELAY_SECS,
+    "wry-print-temp-cleanup",
+    Box::new(move || remove_print_temp_file(&path)),
+  );
+}
+
+/// Success-path backstop: the dialog is open and the print-state callback owns
+/// the cleanup; this sweep only fires if that terminal event never arrives
+/// (session torn down mid-dialog). It drops the registry entry and deletes the
+/// file if the callback has not already done so.
+fn schedule_print_temp_backstop(webview_id: &str, path: &str) {
+  let webview_id = webview_id.to_string();
+  let path = path.to_string();
+  spawn_print_temp_sweep(
+    PRINT_TEMP_BACKSTOP_DELAY_SECS,
+    "wry-print-temp-backstop",
+    Box::new(move || {
+      unregister_print_temp(&webview_id, &path);
+      remove_print_temp_file(&path);
+    }),
+  );
 }
 
 /// Review #18: the pure clamp behind [`InnerWebView::zoom`], factored out so
@@ -997,19 +993,34 @@ impl PendingOp {
           log::warn!("[wry] pending create_pdf failed: {}", e);
           // Review #41: the failed create-pdf arm skips `print`, and the
           // ArkTS create-pdf op keeps running past this failure (bridge
-          // timeouts do not cancel it) and still writes the file.
-        } else if let Err(e) = handle.print(&path).await {
-          log::warn!("[wry] pending print failed: {}", e);
-          // Review W29-13: the print call can fail BEFORE the ArkTS
-          // `printPdf` body runs — an inactive bridge context, a disposed
-          // surface, or a transport failure.
+          // timeouts do not cancel it) and still writes the file. No dialog
+          // opens, so no print-state event will arrive: use the delayed
+          // failure sweep.
+          schedule_print_temp_cleanup(&path);
+        } else {
+          // Register before `print`: the print call returns as soon as the
+          // dialog opens, and a terminal print-state event (`succeed`/`fail`/
+          // `cancel`) may arrive before this task resumes. The ability's
+          // `printPdf` treats the path as caller-owned and never deletes it,
+          // so the per-controller print-state callback deletes it on a
+          // terminal state.
+          let webview_id = handle.id().to_string();
+          register_print_temp(&webview_id, &path);
+          if let Err(e) = handle.print(&path).await {
+            log::warn!("[wry] pending print failed: {}", e);
+            // Review W29-13: the print call can fail BEFORE the ArkTS
+            // `printPdf` body runs — an inactive bridge context, a disposed
+            // surface, or a transport failure. No dialog opens, so drop the
+            // registration and fall back to the delayed failure sweep.
+            unregister_print_temp(&webview_id, &path);
+            schedule_print_temp_cleanup(&path);
+          } else {
+            // Dialog is open; the print-state callback owns the cleanup. The
+            // backstop covers a lost terminal event (e.g. session torn down
+            // while the dialog is open).
+            schedule_print_temp_backstop(&webview_id, &path);
+          }
         }
-        // The sweep runs for every outcome: after a failed step (the ArkTS
-        // op may still write the file late) and after a successful print
-        // (the current ability's `printPdf` treats the path as caller-owned
-        // and never deletes it — pre-#150 it unlinked on task finish, so
-        // this sweep is now the only cleanup of the wry-owned temp file).
-        schedule_print_temp_cleanup(&path);
       }
       PendingOp::Eval(js, callback) => {
         let result = handle.evaluate_script(js).await;
@@ -1753,6 +1764,17 @@ impl InnerWebView {
       url_cache_end.lock().unwrap().clone_from(&event.url);
       if let Some(handler) = &on_page_load_end {
         (handler.0)(PageLoadEvent::Finished, event.url);
+      }
+    });
+
+    // Print-job terminal states: delete the temp PDF owned by the in-flight
+    // print of this controller once the OS print job reaches a terminal state.
+    // `block` is not a terminal state. The registration happens in
+    // `PendingOp::Print` before `handle.print` returns.
+    let print_webview_id = id.clone();
+    callbacks_builder = callbacks_builder.on_print_state(move |event| {
+      if matches!(event.state.as_str(), "succeed" | "fail" | "cancel") {
+        cleanup_print_temp_for_webview(&print_webview_id, &event.state);
       }
     });
 

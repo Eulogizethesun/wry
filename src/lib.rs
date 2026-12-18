@@ -621,17 +621,21 @@ struct WebViewAttributes<'a> {
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   /// - **OHOS**: passed through as the webview's keyboard zoom-hotkey policy.
-  ///   It controls whether the host accelerator matcher consumes Ctrl+/-/0
-  ///   before the page sees them. ArkWeb's own Ctrl combo zoom is pinned off
-  ///   on API 22+ for every webview built through wry's builder
-  ///   (`zoomControlAccess(false)`), so letting the keys reach a page that
-  ///   also runs a page-level handler does not stack engine zoom with that
-  ///   handler's zoom; APIs below 22 keep the engine path (known limitation).
-  ///   Pinch zoom is not gated by
-  ///   this flag on OHOS. The flag is sent for every created webview (never
-  ///   omitted), and the accelerator matcher keys on the whole window: a
-  ///   webview created later on the same window overwrites the window-level
-  ///   policy with its own flag (last-writer-wins).
+  ///   It controls whether the host key interceptor consumes Ctrl+/-/0 before
+  ///   the page sees them. ArkWeb's own Ctrl combo zoom is disabled on API
+  ///   22+ for every webview built through wry's builder
+  ///   (`zoomControlAccess(false)`, a property only available from API 22).
+  ///   On API 15–21 that property does not exist, so the engine's Ctrl combo
+  ///   zoom cannot be disabled from the application: with the flag on the
+  ///   keys reach both the page (where a host-provided handler or polyfill
+  ///   zooms by absolute targets) and ArkWeb (whose relative engine steps can
+  ///   stack with those absolute targets). Pinch zoom is not gated by this
+  ///   flag on OHOS. The flag is sent for every created webview (never
+  ///   omitted) and is kept per controller: each webview in a window retains
+  ///   its own flag, the active policy follows the focused controller, and
+  ///   when a controller is removed the policy falls back to a remaining
+  ///   controller's own flag (or, when none remain, to the removed entry's
+  ///   values).
   pub zoom_hotkeys_enabled: bool,
 
   /// Whether load the provided html string to [`WebView`].
@@ -1396,13 +1400,16 @@ impl<'a> WebViewBuilder<'a> {
   ///   see <https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/archive?tabs=dotnetcsharp#10865-prerelease>
   ///
   /// - **OHOS**: gestures are never gated (no WebView2-style best-effort
-  ///   limitation); the flag only controls whether the accelerator matcher
+  ///   limitation); the flag only controls whether the host key interceptor
   ///   consumes Ctrl+/-/0. With the flag on the key events reach the page,
-  ///   where a host-provided page handler may zoom; with it off the matcher
-  ///   consumes the combos and the page sees nothing. ArkWeb's own combo
-  ///   zoom is pinned off on API 22+ for every webview built through wry's
-  ///   builder; older APIs keep the engine path and may stack it on top of a
-  ///   page-side handler.
+  ///   where a host-provided page handler may zoom; with it off the
+  ///   interceptor consumes the combos and the page sees nothing. ArkWeb's
+  ///   own Ctrl combo zoom is disabled on API 22+ for every webview built
+  ///   through wry's builder (`zoomControlAccess(false)`). That property is
+  ///   only available from API 22: on API 15–21 the engine's Ctrl combo zoom
+  ///   cannot be disabled from the application, so with the flag on its
+  ///   relative engine steps can stack with the page handler's (polyfill's)
+  ///   absolute zoom targets.
   ///
   /// - **macOS / Linux / Android / iOS**: Unsupported
   pub fn with_hotkeys_zoom(mut self, zoom: bool) -> Self {
