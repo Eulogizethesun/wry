@@ -41,13 +41,14 @@ static SYNC_APP: OnceLock<OpenHarmonyApp> = OnceLock::new();
 /// env helper, so the runtime publishes the main-thread `Env` here for wry's
 /// synchronous bridge paths ([`refresh_url_cache_from_bridge`]).
 ///
-/// The pointer is deliberately not tied to a bridge session generation: the
-/// ArkTS module runtime keeps the same N-API `Env` across Ability sessions in
-/// one process, and `openharmony-ability` itself validates the env on every
-/// main-thread sync call (`BridgeRuntime::with_main_thread_bridge` rejects an
-/// env whose raw pointer differs from the live endpoint's `owner_env`), so a
-/// pointer from a foreign env fails the bridge call instead of reaching the
-/// wrong session. The last [`set_ohos_env`] call wins.
+/// The pointer is deliberately not tied to a bridge session generation: this
+/// relies on the ArkTS module runtime keeping the same N-API `Env` across
+/// Ability sessions in one process, and `openharmony-ability` validates the
+/// env on every main-thread sync call (`BridgeMainThread::call_sync` in
+/// `crates/ability/src/bridge/runtime.rs` rejects an env whose raw pointer
+/// differs from the live endpoint's `owner_env`), so a pointer from a foreign
+/// env fails the bridge call instead of reaching the wrong session. The last
+/// [`set_ohos_env`] call wins.
 static MAIN_THREAD_ENV: Mutex<Option<usize>> = Mutex::new(None);
 
 /// Edge-trigger latch for the missing-env warning in
@@ -62,11 +63,12 @@ static ENV_WARN_LATCHED: AtomicBool = AtomicBool::new(false);
 ///
 /// Call this from the embedding runtime's NAPI initialization entry. There is
 /// no per-session ordering requirement and no need to re-publish on a rebuilt
-/// Ability session: the ArkTS module runtime reuses the same N-API `Env` for
-/// every session in the process, and `openharmony-ability`'s
-/// `BridgeRuntime::with_main_thread_bridge` checks the supplied env's raw
-/// pointer against the live session endpoint's `owner_env` on each call (a
-/// foreign pointer is rejected with an explicit error). Calling
+/// Ability session, relying on the ArkTS module runtime reusing the same
+/// N-API `Env` for every session in the process. `openharmony-ability`'s
+/// `BridgeMainThread::call_sync` (`crates/ability/src/bridge/runtime.rs`)
+/// checks the supplied env's raw pointer against the live session endpoint's
+/// `owner_env` on each call (a foreign pointer is rejected with an explicit
+/// error). Calling
 /// `set_ohos_env` again simply replaces the stored pointer. Without a
 /// published env, `url()` on the main thread logs a one-shot warning per
 /// failure streak and returns its cached value instead of refreshing through
@@ -692,12 +694,11 @@ enum PendingOp {
   SetDevtools(Arc<AtomicBool>),
 }
 
-/// Settle window for the orphaned print-temp sweep below, in seconds past
-/// the failed step (or completed `PendingOp::Print`) that scheduled it. The
-/// Failure-path sweep delay for the `wry_print_*.pdf` temp file created by
-/// `InnerWebView::print`. Used only when the print flow ends without a dialog
-/// / print job (`create-pdf` or `print` call failed, so no print-state event
-/// will ever arrive). The ArkTS `create-pdf` operation is NOT cancelled by the
+/// Sweep delay for a `wry_print_*.pdf` temp file owned by a print that no
+/// longer has a live owner: a failed `create-pdf` / `print` call (no dialog or
+/// print job exists, so no print-state event will ever arrive) or a webview
+/// disposed while its print registration was still present. The ArkTS
+/// `create-pdf` operation is NOT cancelled by the
 /// bridge timeout (JS has no cooperative cancellation), and it writes
 /// `${path}.tmp.<ts>.<seq>` then commits with `renameSync(tempPath, path)` —
 /// so a late commit RE-CREATES `path` after an immediate delete and the sweep
@@ -710,19 +711,12 @@ enum PendingOp {
 /// the sweep.
 const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
 
-/// Backstop delay for a successful print: after `print` returns the dialog is
-/// open and the temp PDF must remain readable until the OS print job reports
-/// a terminal state, which the print-state callback handles. This sweep only
-/// covers a lost terminal event (for example a session torn down while the
-/// dialog is open, whose callbacks are retired and will never fire); 30
-/// minutes is far beyond any interactive print dialog and spooler read.
-const PRINT_TEMP_BACKSTOP_DELAY_SECS: u64 = 30 * 60;
-
 /// Temp PDF paths owned by in-flight print dialogs, keyed by webview id. A
 /// path is registered before `handle.print` so that a terminal print-state
 /// event (`succeed`/`fail`/`cancel`) arriving early can still find and delete
-/// it; the registry entry is removed by the print-state callback or by the
-/// backstop sweep.
+/// it; the registry entry is removed by the print-state callback or by
+/// [`InnerWebView::dispose_child`]. A sweep never deletes a path that is still
+/// registered here.
 static PRINT_TEMP_PATHS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
 fn print_temp_paths() -> &'static Mutex<HashMap<String, String>> {
@@ -747,17 +741,19 @@ fn unregister_print_temp(webview_id: &str, path: &str) {
   }
 }
 
+/// Remove and return the registered temp path for `webview_id`, if any.
+fn take_print_temp_for_webview(webview_id: &str) -> Option<String> {
+  print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .remove(webview_id)
+}
+
 /// Delete the temp PDF registered for `webview_id`, if any. Called by the
 /// per-controller print-state callback when the OS print job reaches a
 /// terminal state (`succeed`/`fail`/`cancel`; `block` is not terminal).
 fn cleanup_print_temp_for_webview(webview_id: &str, state: &str) {
-  let path = {
-    let mut map = print_temp_paths()
-      .lock()
-      .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.remove(webview_id)
-  };
-  if let Some(path) = path {
+  if let Some(path) = take_print_temp_for_webview(webview_id) {
     log::debug!(
       "[wry] print job for webview '{}' reached terminal state '{}'; removing temp file: {}",
       webview_id,
@@ -766,6 +762,15 @@ fn cleanup_print_temp_for_webview(webview_id: &str, state: &str) {
     );
     remove_print_temp_file(&path);
   }
+}
+
+/// Whether `path` is still registered to an in-flight print.
+fn print_temp_is_active(path: &str) -> bool {
+  print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .values()
+    .any(|registered| registered == path)
 }
 
 /// Best-effort delete of a wry-owned print temp file: NotFound is success
@@ -800,6 +805,21 @@ fn spawn_print_temp_sweep(
   }
 }
 
+/// Delete `path` unless it is still registered to an in-flight print. A
+/// delayed sweep must never remove a file a live print dialog or spooler is
+/// still reading; the registration is removed by the terminal print-state
+/// callback or by webview disposal before a sweep can win the race.
+fn sweep_print_temp_file(path: &str) {
+  if print_temp_is_active(path) {
+    log::debug!(
+      "[wry] print temp cleanup skipped: '{}' is still registered to an in-flight print",
+      path
+    );
+    return;
+  }
+  remove_print_temp_file(path);
+}
+
 /// Failure-path sweep: the `create-pdf` or `print` call failed, so no print
 /// dialog / print job exists and no print-state terminal event will arrive.
 /// The delayed delete waits for a late ArkTS `create-pdf` commit (see
@@ -817,25 +837,23 @@ fn schedule_print_temp_cleanup(path: &str) {
   spawn_print_temp_sweep(
     PRINT_TEMP_CLEANUP_DELAY_SECS,
     "wry-print-temp-cleanup",
-    Box::new(move || remove_print_temp_file(&path)),
+    Box::new(move || sweep_print_temp_file(&path)),
   );
 }
 
-/// Success-path backstop: the dialog is open and the print-state callback owns
-/// the cleanup; this sweep only fires if that terminal event never arrives
-/// (session torn down mid-dialog). It drops the registry entry and deletes the
-/// file if the callback has not already done so.
-fn schedule_print_temp_backstop(webview_id: &str, path: &str) {
-  let webview_id = webview_id.to_string();
-  let path = path.to_string();
-  spawn_print_temp_sweep(
-    PRINT_TEMP_BACKSTOP_DELAY_SECS,
-    "wry-print-temp-backstop",
-    Box::new(move || {
-      unregister_print_temp(&webview_id, &path);
-      remove_print_temp_file(&path);
-    }),
-  );
+/// Disposal sweep: the webview was disposed while a print temp path was still
+/// registered, so its print-state callback is retired and no terminal event
+/// will fire. Drop the registration and schedule the failure sweep, which
+/// still skips the file if a newer print claimed the same path.
+fn schedule_print_temp_dispose_cleanup(webview_id: &str) {
+  if let Some(path) = take_print_temp_for_webview(webview_id) {
+    log::debug!(
+      "[wry] webview '{}' disposed with a print temp file still registered; scheduling cleanup: {}",
+      webview_id,
+      path
+    );
+    schedule_print_temp_cleanup(&path);
+  }
 }
 
 /// Review #18: the pure clamp behind [`InnerWebView::zoom`], factored out so
@@ -1014,12 +1032,10 @@ impl PendingOp {
             // registration and fall back to the delayed failure sweep.
             unregister_print_temp(&webview_id, &path);
             schedule_print_temp_cleanup(&path);
-          } else {
-            // Dialog is open; the print-state callback owns the cleanup. The
-            // backstop covers a lost terminal event (e.g. session torn down
-            // while the dialog is open).
-            schedule_print_temp_backstop(&webview_id, &path);
           }
+          // On success the dialog is open and the print-state callback owns
+          // the cleanup. If the webview is disposed before a terminal event,
+          // `dispose_child` takes the registration and schedules cleanup.
         }
       }
       PendingOp::Eval(js, callback) => {
@@ -3015,6 +3031,10 @@ impl InnerWebView {
           e
         );
       }
+      // The print-state callback is retired with the controller, so a print
+      // temp file still registered for this webview would otherwise never be
+      // cleaned up.
+      schedule_print_temp_dispose_cleanup(&self.id);
     }
   }
 
@@ -5558,5 +5578,52 @@ mod tests {
       Some(""),
       "non-UTF-8 values degrade to the empty string (pre-existing behavior)"
     );
+  }
+
+  // Review W31-3: print temp-file cleanup respects active print registrations.
+
+  #[test]
+  fn ut_print_temp_sweep_skips_active_registration_and_terminal_cleanup_removes() {
+    let path = std::env::temp_dir().join(format!(
+      "wry_print_ut_sweep_{}.pdf",
+      std::process::id()
+    ));
+    let path_string = path.to_string_lossy().to_string();
+    let webview_id = format!("ut-print-sweep-{}", std::process::id());
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    register_print_temp(&webview_id, &path_string);
+    assert!(print_temp_is_active(&path_string));
+
+    // A sweep must not delete a path still registered to an in-flight print.
+    sweep_print_temp_file(&path_string);
+    assert!(path.exists());
+
+    // The terminal print-state callback unregisters and removes the file.
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!print_temp_is_active(&path_string));
+    assert!(!path.exists());
+
+    // Once unregistered, the failure sweep removes the file.
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    sweep_print_temp_file(&path_string);
+    assert!(!path.exists());
+  }
+
+  #[test]
+  fn ut_print_temp_dispose_takes_registration_once() {
+    let path = std::env::temp_dir()
+      .join(format!(
+        "wry_print_ut_dispose_{}.pdf",
+        std::process::id()
+      ))
+      .to_string_lossy()
+      .to_string();
+    let webview_id = format!("ut-print-dispose-{}", std::process::id());
+
+    register_print_temp(&webview_id, &path);
+    assert_eq!(take_print_temp_for_webview(&webview_id).as_deref(), Some(path.as_str()));
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
   }
 }

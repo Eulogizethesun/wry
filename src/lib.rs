@@ -634,8 +634,9 @@ struct WebViewAttributes<'a> {
   ///   omitted) and is kept per controller: each webview in a window retains
   ///   its own flag, the active policy follows the focused controller, and
   ///   when a controller is removed the policy falls back to a remaining
-  ///   controller's own flag (or, when none remain, to the removed entry's
-  ///   values).
+  ///   attached controller's own flag (or, when no attached sibling remains,
+  ///   to the default policy; the per-window binding is disposed when no
+  ///   sibling remains at all).
   pub zoom_hotkeys_enabled: bool,
 
   /// Whether load the provided html string to [`WebView`].
