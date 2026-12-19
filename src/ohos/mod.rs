@@ -716,14 +716,24 @@ const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
 
 /// How long a registration counts as an in-flight print. Mirrors the
 /// ability's fixed 120s `PrintTask` listener hold (`WebviewMedia.ets`): the
-/// ability's print coordinator drops the print task after that hold, emits no
-/// terminal print-state event, and accepts a new print for the same webview.
-/// A registration at or past this age is stale — it no longer blocks a new
+/// ability's print coordinator starts that timer when `print.print` resolves
+/// inside `printPdf` (after `handle.print` reached the ability and before it
+/// returns), drops the print task after the hold, emits no terminal
+/// print-state event, and accepts a new print for the same webview. A
+/// registration at or past this age is stale — it no longer blocks a new
 /// print and no longer shields its temp file from sweeps. The ability timer
-/// starts when `printPdf` runs (at or after registration), so a print accepted
-/// just before expiry can still be refused by the ability; that surfaces as a
-/// `handle.print` error and its own registration is cleaned up there.
+/// and the registration expiry can skew by the bridge round-trip, so a print
+/// accepted just before expiry can still be refused by the ability; that
+/// surfaces as a `handle.print` error and its own registration is cleaned up
+/// there.
 const PRINT_TEMP_REGISTRATION_HOLD_SECS: u64 = 120;
+
+/// Extra delay past [`PRINT_TEMP_REGISTRATION_HOLD_SECS`] before the expiry
+/// sweep of a registration that never received a terminal print-state event
+/// runs. The sweep is armed when `handle.print` returns `Ok` (after the
+/// ability started its `PrintTask` hold timer), so the grace keeps the sweep
+/// strictly behind that timer.
+const PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS: u64 = 5;
 
 /// A registered print temp path and when its registration stops being live.
 struct PrintTempRegistration {
@@ -743,14 +753,18 @@ fn print_temp_registration_is_live(
 /// event (`succeed`/`fail`/`cancel`) arriving early can still find and delete
 /// it; only one print is tracked per webview while its registration is live
 /// (the ability refuses a concurrent print for the same webview). The registry
-/// entry is removed by the print-state callback or by
-/// [`InnerWebView::dispose_child`]. The ability drops its `PrintTask` listeners
-/// after a fixed 120s hold without emitting a terminal event, and reports
-/// success without registering listeners when `PrintTask` has no `.on`; such a
-/// registration ages out after [`PRINT_TEMP_REGISTRATION_HOLD_SECS`] (later
-/// prints replace it and schedule cleanup of the stale file, and disposal
-/// still takes it). A sweep never deletes a path that is still registered to a
-/// live registration.
+/// entry is removed by the print-state callback, by
+/// [`unregister_print_temp`] when `handle.print` fails, by
+/// [`InnerWebView::dispose_child`], or by [`expire_print_temp`]. The ability
+/// drops its `PrintTask` listeners after a fixed 120s hold without emitting a
+/// terminal event, and reports success without registering listeners when
+/// `PrintTask` has no `.on`; such a registration ages out after
+/// [`PRINT_TEMP_REGISTRATION_HOLD_SECS`]: the expiry sweep armed by
+/// [`arm_print_temp_expiry`] after `handle.print` succeeds deletes the temp
+/// file once the hold plus [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] has elapsed
+/// without a terminal event (later prints also replace it and schedule cleanup
+/// of the stale file, and disposal still takes it). A sweep never deletes a
+/// path that is still registered to a live registration.
 static PRINT_TEMP_PATHS: OnceLock<Mutex<HashMap<String, PrintTempRegistration>>> = OnceLock::new();
 
 fn print_temp_paths() -> &'static Mutex<HashMap<String, PrintTempRegistration>> {
@@ -761,7 +775,8 @@ fn print_temp_paths() -> &'static Mutex<HashMap<String, PrintTempRegistration>> 
 /// Returns `false` without touching the existing registration when
 /// `webview_id` already has a live in-flight print; the caller must clean up
 /// `path` itself in that case. A stale registration is replaced and its old
-/// temp file is handed to the failure sweep.
+/// temp file is handed to the failure sweep. The caller arms the expiry sweep
+/// with [`arm_print_temp_expiry`] once `handle.print` returns `Ok`.
 fn register_print_temp(webview_id: &str, path: &str) -> bool {
   let mut map = print_temp_paths()
     .lock()
@@ -794,6 +809,53 @@ fn register_print_temp(webview_id: &str, path: &str) -> bool {
     }
   }
   true
+}
+
+/// Arm the expiry sweep for `webview_id`'s successful `handle.print` call.
+/// Refreshes the registration deadline from this point — the ability started
+/// its own `PrintTask` hold timer while `handle.print` was in flight — and
+/// spawns [`expire_print_temp`] for the hold plus
+/// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`]. Does nothing when the registration
+/// is already gone (a terminal print-state event arrived first, which already
+/// removed the temp file) or now belongs to a different path.
+fn arm_print_temp_expiry(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let Some(registration) = map.get_mut(webview_id) else {
+    return;
+  };
+  if registration.path != path {
+    return;
+  }
+  registration.expires_at = std::time::Instant::now()
+    + std::time::Duration::from_secs(PRINT_TEMP_REGISTRATION_HOLD_SECS);
+  drop(map);
+  let webview_id = webview_id.to_string();
+  let path = path.to_string();
+  spawn_print_temp_sweep(
+    PRINT_TEMP_REGISTRATION_HOLD_SECS + PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS,
+    "wry-print-temp-expiry",
+    Box::new(move || expire_print_temp(&webview_id, &path)),
+  );
+}
+
+/// Expiry sweep for a registration that received no terminal print-state
+/// event: drop the registry entry if it still belongs to `path` and is past
+/// its hold, then sweep the file (which skips the path if a newer print
+/// registered the same one in the meantime).
+fn expire_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map.get(webview_id).is_some_and(|registration| {
+    registration.path == path
+      && !print_temp_registration_is_live(registration.expires_at, std::time::Instant::now())
+  }) {
+    map.remove(webview_id);
+  }
+  drop(map);
+  sweep_print_temp_file(path);
 }
 
 /// Remove the registry entry for `webview_id` when it still points at `path`.
@@ -880,7 +942,9 @@ fn spawn_print_temp_sweep(
 /// Delete `path` unless it is still registered to an in-flight print. A
 /// delayed sweep must never remove a file a live print dialog or spooler is
 /// still reading; the registration is removed by the terminal print-state
-/// callback or by webview disposal before a sweep can win the race.
+/// callback, by [`unregister_print_temp`] when `handle.print` fails, by
+/// webview disposal, or by [`expire_print_temp`] after the hold has elapsed,
+/// before a sweep can win the race.
 fn sweep_print_temp_file(path: &str) {
   if print_temp_is_active(path) {
     log::debug!(
@@ -1117,15 +1181,19 @@ impl PendingOp {
             // registration and fall back to the delayed failure sweep.
             unregister_print_temp(&webview_id, &path);
             schedule_print_temp_cleanup(&path);
+          } else {
+            // On success the dialog is open and the print-state callback
+            // removes the temp file on a terminal state
+            // (`succeed`/`fail`/`cancel`). The ability drops its PrintTask
+            // listeners after a fixed 120s hold without emitting an event (and
+            // reports success without listeners when PrintTask has no `.on`),
+            // so a print without a terminal event ages out after
+            // `PRINT_TEMP_REGISTRATION_HOLD_SECS`; the expiry sweep armed here
+            // deletes its temp file after the hold plus grace. Disposal still
+            // takes the registration and schedules cleanup, and a later print
+            // replaces a stale one.
+            arm_print_temp_expiry(&webview_id, &path);
           }
-          // On success the dialog is open and the print-state callback removes
-          // the temp file on a terminal state (`succeed`/`fail`/`cancel`). The
-          // ability drops its PrintTask listeners after a fixed 120s hold
-          // without emitting an event (and reports success without listeners
-          // when PrintTask has no `.on`), so a print without a terminal event
-          // ages out after `PRINT_TEMP_REGISTRATION_HOLD_SECS`; its temp file
-          // is swept when a later print replaces the registration, or when
-          // `dispose_child` takes the registration and schedules cleanup.
         }
       }
       PendingOp::Eval(js, callback) => {
@@ -5765,5 +5833,68 @@ mod tests {
     assert!(print_temp_is_active(&second));
     cleanup_print_temp_for_webview(&webview_id, "succeed");
     assert!(!print_temp_is_active(&second));
+  }
+
+  #[test]
+  fn ut_print_temp_expiry_sweep_removes_file_without_terminal_event() {
+    let webview_id = format!("ut-print-expiry-{}", std::process::id());
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_expiry_{}.pdf", std::process::id()))
+      .to_string_lossy()
+      .to_string();
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path));
+    // A sweep or expiry firing before the hold elapses leaves the live
+    // print's file and registration alone.
+    sweep_print_temp_file(&path);
+    expire_print_temp(&webview_id, &path);
+    assert!(std::path::Path::new(&path).exists());
+    assert_eq!(take_print_temp_for_webview(&webview_id).as_deref(), Some(path.as_str()));
+    assert!(register_print_temp(&webview_id, &path));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    expire_print_temp(&webview_id, &path);
+    assert!(!std::path::Path::new(&path).exists());
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+  }
+
+  #[test]
+  fn ut_print_temp_arm_expiry_refreshes_deadline_and_ignores_cleaned_print() {
+    let webview_id = format!("ut-print-arm-{}", std::process::id());
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_arm_{}.pdf", std::process::id()))
+      .to_string_lossy()
+      .to_string();
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        // Simulate a slow `handle.print`: the pre-print deadline is about to
+        // lapse, and arming after success must push it out again.
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    arm_print_temp_expiry(&webview_id, &path);
+    assert!(print_temp_is_active(&path));
+
+    // A terminal event before the armed sweep fires removes both the file and
+    // the registration; arming again must not resurrect an entry.
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!std::path::Path::new(&path).exists());
+    arm_print_temp_expiry(&webview_id, &path);
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
   }
 }
