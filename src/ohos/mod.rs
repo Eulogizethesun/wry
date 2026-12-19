@@ -10,12 +10,12 @@ use crate::{
 };
 use cookie::Cookie;
 use http::{Request, Response, Uri};
-use openharmony_ability::MainThreadStatus;
+use openharmony_ability::OpenHarmonyApp;
 use openharmony_ability_plugin_webview::{
   Either, WebviewCallbacksBuilder, WebviewClient, WebviewCreateRequest,
   WebviewDownloadStartResponse, WebviewFullScreenChangeEvent, WebviewHandle,
   WebviewHttpsInterceptResponse, WebviewInitializationScript, WebviewJavascriptProxyBuilder,
-  WebviewPdfConfig, WebviewProtocol, WebviewProtocolOptions, WebviewStyle,
+  WebviewPdfConfig, WebviewProtocol, WebviewProtocolOptions, WebviewStyle, WebviewSyncExt,
 };
 
 /// Re-exported so the runtime layer (`tauri-runtime-wry`) can register the
@@ -24,28 +24,119 @@ use openharmony_ability_plugin_webview::{
 /// registering it, `create` fails with "not installed for '<module>'".
 pub use openharmony_ability_plugin_webview::WebviewBridgePlugin;
 
-/// Sets up the synchronous webview-cookie bridge (`ohos.webview-cookie`) used
-/// by main-thread `cookies_for_url` calls: registers the plugin on the app and
-/// caches the app handle for the sync calls. Call once during OHOS app setup —
-/// mirrors `tray_icon::set_ohos_app`.
+/// Process-global app handle backing wry's synchronous bridge paths
+/// ([`refresh_url_cache_from_bridge`] and the thread classification in
+/// [`ohos_main_thread_status`]). Set once by [`set_ohos_app`].
 ///
-/// The ArkTS counterpart (`WebviewCookiePlugin`) must be present in the host
-/// Ability's `bridgePlugins` list; without it the main-thread cookie fetch
-/// fails with an explicit bridge error (no silent empty results).
+/// The handle is process-global: the first [`set_ohos_app`] call wins and
+/// later calls are ignored. It resolves the active session through
+/// `OpenHarmonyApp::bridge()` on every call, so the same app across Ability
+/// sessions (including a re-created session in the same process) is
+/// supported; multiple distinct `OpenHarmonyApp` instances in one process
+/// are not (the first one stays bound).
+static SYNC_APP: OnceLock<OpenHarmonyApp> = OnceLock::new();
+
+/// N-API main-thread `Env` captured from the embedding runtime's NAPI init
+/// entry. `openharmony-ability` #150 removed the process-global thread-local
+/// env helper, so the runtime publishes the main-thread `Env` here for wry's
+/// synchronous bridge paths ([`refresh_url_cache_from_bridge`]).
 ///
-/// Registration errors are not propagated: on failure this logs via
-/// `log::error!` and returns normally (same swallow semantics as
-/// `tray_icon::set_ohos_app`). A swallowed failure then surfaces as an
-/// explicit `Err` from the first main-thread `cookies_for_url` call
-/// ("webview cookie sync app not set — the embedding runtime must call
-/// wry::set_ohos_app during setup"), never as silent empty results.
-/// Calling this twice is harmless: the second registration attempt is
-/// rejected by the bridge registry and only logged; the first
-/// registration stays in effect.
-pub fn set_ohos_app(app: openharmony_ability::OpenHarmonyApp) {
-  if let Err(e) = openharmony_ability_plugin_webview::set_cookie_sync_app(&app) {
+/// The pointer is deliberately not tied to a bridge session generation: this
+/// relies on the ArkTS module runtime keeping the same N-API `Env` across
+/// Ability sessions in one process, and `openharmony-ability` validates the
+/// env on every main-thread sync call (`BridgeMainThread::call_sync` in
+/// `crates/ability/src/bridge/runtime.rs` rejects an env whose raw pointer
+/// differs from the live endpoint's `owner_env`), so a pointer from a foreign
+/// env fails the bridge call instead of reaching the wrong session. The last
+/// [`set_ohos_env`] call wins.
+static MAIN_THREAD_ENV: Mutex<Option<usize>> = Mutex::new(None);
+
+/// Edge-trigger latch for the missing-env warning in
+/// [`refresh_url_cache_from_bridge`]: warn once per failure streak and reset
+/// as soon as an env is available again, so a runtime that never publishes an
+/// env does not log a warning on every `url()` call while a later failure
+/// streak still warns.
+static ENV_WARN_LATCHED: AtomicBool = AtomicBool::new(false);
+
+/// Records the N-API main-thread `Env` for wry's synchronous bridge calls
+/// (`url()` refresh through the main-thread sync bridge).
+///
+/// Call this from the embedding runtime's NAPI initialization entry. There is
+/// no per-session ordering requirement and no need to re-publish on a rebuilt
+/// Ability session, relying on the ArkTS module runtime reusing the same
+/// N-API `Env` for every session in the process. `openharmony-ability`'s
+/// `BridgeMainThread::call_sync` (`crates/ability/src/bridge/runtime.rs`)
+/// checks the supplied env's raw pointer against the live session endpoint's
+/// `owner_env` on each call (a foreign pointer is rejected with an explicit
+/// error). Calling
+/// `set_ohos_env` again simply replaces the stored pointer. Without a
+/// published env, `url()` on the main thread logs a one-shot warning per
+/// failure streak and returns its cached value instead of refreshing through
+/// the bridge. The env is process-global (one app per process, matching
+/// [`set_ohos_app`]).
+pub fn set_ohos_env(env: &openharmony_ability::napi_ohos::Env) {
+  let raw = env.raw() as usize;
+  let mut slot = MAIN_THREAD_ENV
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  *slot = Some(raw);
+  // A fresh env ends any earlier missing-env failure streak, even if no
+  // `url()` refresh observes it before the next failure.
+  ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
+}
+
+/// Returns the published main-thread `Env`, if any. Whether the pointer
+/// belongs to the live bridge session is validated by the ability: the
+/// `owner_env` check inside `BridgeMainThread::call_sync`
+/// (`crates/ability/src/bridge/runtime.rs`) behind the
+/// `OpenHarmonyApp::with_main_thread_bridge` accessor
+/// (`crates/ability/src/app/session.rs`) on the sync call itself.
+fn main_thread_env() -> Option<openharmony_ability::napi_ohos::Env> {
+  let slot = MAIN_THREAD_ENV
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let raw = (*slot)?;
+  if raw == 0 {
+    return None;
+  }
+  Some(openharmony_ability::napi_ohos::Env::from_raw(raw as *mut _))
+}
+
+/// Sets up the synchronous webview bridge used by the main-thread `url()`
+/// path: registers the `ohos.webview-sync` Rust plugin on the app and caches
+/// the app handle for later sync calls and thread classification. Call once
+/// during OHOS app setup — mirrors `tray_icon::set_ohos_app`.
+///
+/// The ArkTS counterpart (`WebviewSyncPlugin`) MUST be present in the host
+/// Ability's `bridgePlugins` list before the Ability session initializes.
+/// `set_ohos_app` registers the `ohos.webview-sync` Rust plugin
+/// unconditionally; when the host does not declare the matching ArkTS
+/// factory, `BridgePluginManager.configure` throws ("Rust bridge plugin
+/// 'ohos.webview-sync' has no matching ArkTS factory in
+/// NativeAbility.bridgePlugins"), which turns into a failure of the whole
+/// Ability session initialization — not merely a later URL read. Embedders
+/// upgrading from the old `WebviewCookiePlugin` / `ohos.webview-url` sync
+/// plugin must add `WebviewSyncPlugin` to `bridgePlugins`. Cookie reads use
+/// the native ArkWeb `CookieManager` directly rather than the bridge. The app
+/// handle is also what tells wry whether the caller runs on the main thread.
+///
+/// Also call [`set_ohos_env`] from the NAPI initialization entry so the
+/// main-thread sync `url()` refresh can reach the bridge.
+///
+/// Process-global handle: calling this twice is harmless but the first call
+/// wins and later calls keep the first app handle. Because the handle
+/// resolves the active bridge session on each use, new Ability sessions of
+/// the same app work without re-calling this.
+pub fn set_ohos_app(app: OpenHarmonyApp) {
+  if SYNC_APP.set(app.clone()).is_err() {
+    log::debug!("[wry] set_ohos_app called twice; keeping the first app handle");
+    return;
+  }
+  if let Err(e) =
+    app.register_plugin(openharmony_ability_plugin_webview::WebviewSyncBridgePlugin)
+  {
     log::error!(
-      "[wry] failed to set up the webview-cookie sync bridge: {}",
+      "[wry] failed to register the webview sync bridge: {}",
       e
     );
   }
@@ -83,15 +174,15 @@ pub(crate) fn virtual_pixel_ratio() -> f64 {
 /// display binding.
 ///
 /// Gate F6 (PR#26 review round 2): a `Physical` component carrying the
-/// [`I32_MIN_SENTINEL`] is screened BEFORE the division. The ArkTS render
-/// layer receives logical values and identifies unset components by exact
-/// equality with the sentinel; a blind `x / vp` would destroy that exact
-/// value (i32::MIN / 1.9 != i32::MIN) and the sentinel would be applied as a
-/// real position. A sentinel component therefore maps 1:1 onto the sentinel
-/// logical value - the cache merge ([`merge_bounds_into_cache`]) and the
-/// ArkTS side then judge the identical value. `Logical` inputs need no
-/// screening: `to_logical` is an identity there, so a sentinel component
-/// already reaches the render layer untouched.
+/// [`I32_MIN_SENTINEL`] is screened BEFORE the division. wry identifies unset
+/// components by exact equality with the sentinel in the cache merge
+/// ([`merge_bounds_into_cache`]) and in `PendingOp::SetBounds`, which
+/// translates them to `None` before calling the ability's `set_bounds`; a
+/// blind `x / vp` would destroy that exact value (i32::MIN / 1.9 != i32::MIN)
+/// and the sentinel would be treated as a real position. A sentinel component
+/// therefore maps 1:1 onto the sentinel logical value. `Logical` inputs need
+/// no screening: `to_logical` is an identity there, so a sentinel component
+/// already reaches wry's sentinel checks untouched.
 pub(crate) fn geometry_to_logical_vp(value: dpi::Position, vp: f64) -> (f64, f64) {
   let (raw_x, raw_y) = position_components(value);
   let (x, y): (f64, f64) = value.to_logical::<f64>(vp).into();
@@ -126,8 +217,9 @@ pub(crate) fn size_to_logical_vp(value: dpi::Size, vp: f64) -> (f64, f64) {
 /// contract (tauri-runtime-wry `OHOS_BOUNDS_UNSET`, issue
 /// Eulogizethesun/tauri#241): `i32::MIN` widened to f64. tauri-runtime-wry
 /// sends it as a LOGICAL whole-axis pair (`ohos_unspecified_position` /
-/// `ohos_unspecified_size`) so the exact value reaches the ArkTS render layer,
-/// which skips sentinel components and applies only the set ones.
+/// `ohos_unspecified_size`). wry keeps the exact value for its cache merge and
+/// translates it to `None` in `PendingOp::SetBounds`; the ability layer treats
+/// a `None` component as untouched and applies only the set ones.
 const I32_MIN_SENTINEL: f64 = i32::MIN as f64;
 
 /// Raw (x, y) components of a `dpi::Position` with NO logical/physical
@@ -155,9 +247,10 @@ fn size_components(s: dpi::Size) -> (f64, f64) {
 /// position/size.
 ///
 /// Gate F5 (PR#26 review round 2): the merge is per COMPONENT, matching the
-/// ArkTS render layer's granularity (it skips sentinel components and
-/// applies only the set ones). Whether a single-component sentinel can
-/// arrive splits by input surface. The internal producers -
+/// ability `set_bounds` wire's granularity (sentinel components become `None`
+/// and are left untouched while the set ones apply). Whether a
+/// single-component sentinel can arrive splits by input surface. The internal
+/// producers -
 /// tauri-runtime-wry's own construction sites - never emit a
 /// single-component sentinel: the `SetSize` and `SetPosition` construction
 /// sites send whole-axis sentinel pairs (`SetSize` rides
@@ -213,10 +306,13 @@ fn size_components(s: dpi::Size) -> (f64, f64) {
 /// `set_bounds` overwrote it. With the gate the component keeps its cached
 /// value instead — the same "unset component" semantics the sentinel path
 /// already documents. Boundary (disclosed): this gate governs the cache
-/// read-back only, like the sentinel screening — the dispatched
-/// `PendingOp::SetBounds` still carries the raw vp conversion, and the ArkTS
-/// render layer's behavior on non-finite geometry is a device-side question
-/// outside this contract.
+/// read-back only, unlike the sentinel translation in `PendingOp::SetBounds` —
+/// the dispatched `PendingOp::SetBounds` still carries non-finite components
+/// as `Some(NaN/±inf)` through the raw vp conversion. The ability layer
+/// rejects that deterministically: `WebviewSetBoundsRequest::validate` in the
+/// Rust bridge errors on non-finite x/y and on non-finite or negative
+/// width/height, and the ArkTS `parseSetBoundsPayload` throws on the same
+/// conditions, so such a request never applies (wry only logs the error).
 fn merge_bounds_into_cache(cache: &mut Rect, incoming: Rect) {
   let (ix, iy) = position_components(incoming.position);
   // Review #29: `is_finite` screens NaN / ±inf alongside the sentinel —
@@ -293,16 +389,75 @@ fn dispose_once(disposed: &AtomicBool) -> bool {
 
 // --- #192: url() three-state main-thread sync refresh ---------------------------
 
-/// Refreshes `cache` from the live controller URL through the `ohos.webview-url`
-/// main-thread sync bridge (ArkTS `getUrlSync`). Runs ONLY on the NAPI main
-/// thread -- the MainThreadSync bridge contract (`with_main_thread_bridge` is a
-/// re-entrant direct call, so there is no timeout construct on this path at
-/// all: zero recv_timeout, zero block_on). Any failure -- sync app not
-/// registered, main-thread Env gone, bridge error -- keeps the cached value
-/// with a debug log: `url()` never fails just because the sync bridge does.
+/// Which role the calling thread plays for the synchronous bridge.
+///
+/// Mirrors the tri-state classification `cookies_for_url` documents: a
+/// main-thread caller cannot block on the async bridge (its TSFN response
+/// needs that same thread to pump), so it uses the re-entrant sync path
+/// instead; a worker can block; an unclassified caller (no bridge session yet)
+/// must not touch either path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainThreadStatus {
+  Main,
+  Worker,
+  Uninitialized,
+}
+
+/// Classifies the calling thread from the live bridge session.
+///
+/// The authoritative answer is the session's own main-thread id
+/// ([`openharmony_ability::BridgeRuntime::is_main_thread`]), not a
+/// first-construction heuristic (a direct-wry embedder may build the first
+/// webview on a worker; the old heuristic then misrecorded that thread as main
+/// forever). Without an app handle or an active session the answer is
+/// `Uninitialized`: [`set_ohos_app`] has not been called or the app has no
+/// active bridge session, so no sync call is safe.
+fn ohos_main_thread_status() -> MainThreadStatus {
+  let Some(app) = SYNC_APP.get() else {
+    return MainThreadStatus::Uninitialized;
+  };
+  match app.bridge() {
+    Ok(bridge) if bridge.is_main_thread() => MainThreadStatus::Main,
+    Ok(_) => MainThreadStatus::Worker,
+    Err(_) => MainThreadStatus::Uninitialized,
+  }
+}
+
+/// Refreshes `cache` from the live controller URL through the `ohos.webview-sync`
+/// main-thread sync bridge (ArkTS `WebviewSyncPlugin`). Runs ONLY on the NAPI
+/// main thread -- the MainThreadSync bridge contract (`with_main_thread_bridge`
+/// is a re-entrant direct call, so there is no timeout construct on this path
+/// at all: zero recv_timeout, zero block_on). Any failure -- sync app not
+/// registered, main-thread Env missing (logged as a warning), bridge error
+/// (including the ability's `owner_env` rejection of a foreign env) -- keeps
+/// the cached value: `url()` never fails just because the sync bridge does.
 fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
-  match openharmony_ability_plugin_webview::webview_url_on_main_thread(webview_id) {
-    Ok(url) => *cache.lock().unwrap() = url,
+  let Some(app) = SYNC_APP.get() else {
+    log::debug!("[wry] url(): sync bridge app not set, keeping cached url");
+    return;
+  };
+  // The sync bridge needs the main-thread N-API `Env`; the embedding runtime
+  // publishes it via [`set_ohos_env`], and we only reach this path on the
+  // main thread (`ohos_main_thread_status` proved it).
+  let Some(env) = main_thread_env() else {
+    if !ENV_WARN_LATCHED.swap(true, Ordering::Relaxed) {
+      log::warn!(
+        "[wry] url(): main-thread N-API Env missing (call wry::set_ohos_env from the NAPI init entry); keeping cached url"
+      );
+    } else {
+      log::debug!(
+        "[wry] url(): main-thread N-API Env still missing, keeping cached url"
+      );
+    }
+    return;
+  };
+  // An env is available again, so any later missing-env failure is a new
+  // streak and should warn once more.
+  ENV_WARN_LATCHED.store(false, Ordering::Relaxed);
+  match app.get_url_sync(&env, webview_id) {
+    Ok(url) => {
+      *cache.lock().unwrap() = url;
+    }
     Err(e) => log::debug!("[wry] url(): main-thread sync bridge failed, keeping cached url: {e}"),
   }
 }
@@ -312,14 +467,15 @@ fn refresh_url_cache_from_bridge(webview_id: &str, cache: &Mutex<String>) {
 ///
 /// 1. **Main** -- the async bridge is unusable on the main thread (its TSFN
 ///    response needs this very thread to pump), so the URL is refreshed
-///    synchronously through the dedicated `ohos.webview-url` MainThreadSync
-///    plugin and written back to the cache. This closes the stale-cache gap
+///    synchronously through the `ohos.webview-sync` MainThreadSync plugin and
+///    written back to the cache. This closes the stale-cache gap
 ///    after SPA pushState navigation, which the page-begin/end event cache
 ///    never observes.
 /// 2. **Worker** -- zero bridge traffic: return the cache (prefilled with the
 ///    initial URL at creation, updated by page events).
-/// 3. **Uninitialized** (render entry not yet run) -- thread classification is
-///    impossible, so no bridge call is safe either way: return the cache.
+/// 3. **Uninitialized** (no app handle or no active bridge session) -- thread
+///    classification is impossible, so no bridge call is safe either way:
+///    return the cache.
 ///
 /// No path blocks: the only bridge touch is the re-entrant MainThreadSync
 /// direct call on the main thread.
@@ -403,9 +559,9 @@ impl BridgeExecutor {
     // runtime.
     //
     // Thread classification for sync-vs-async dispatch lives in
-    // `cookies_for_url` via openharmony-ability's render-entry signal
-    // (`main_thread_status`), NOT here. The old design captured "the thread
-    // that first constructed this executor" as the main thread — an unproven
+    // `ohos_main_thread_status` (the live bridge session's own main-thread
+    // id), NOT here. The old design captured "the thread that first
+    // constructed this executor" as the main thread — an unproven
     // assumption that misclassified direct-wry embedders building their first
     // webview on a worker, which was then misrecorded as main forever
     // (issue #145).
@@ -541,65 +697,298 @@ enum PendingOp {
   SetDevtools(Arc<AtomicBool>),
 }
 
-/// Review #41: settle window for the orphaned print-temp sweep below, in
-/// seconds past the create-pdf OR print failure that scheduled it (review
-/// W29-13 added the print arm). The ArkTS `create-pdf` operation is
-/// NOT cancelled by the bridge timeout (JS has no cooperative cancellation),
-/// and its `openSync(CREATE|TRUNC)` RE-CREATES the file after an immediate
-/// delete — so the sweep must wait for the in-flight write to settle. The
-/// 60s heavy-action budget (companion `snapshot_call_options`,
-/// plugin-webview) has already elapsed when this runs only on the TIMEOUT
-/// path (180s total there); an ArkTS quick `success:false` — or a failure
-/// that surfaces before the call even runs — fires at ~t=0, so its sweep
-/// runs ~120s past the failure. 120s in both shapes leaves a
-/// generous margin for the still-running ArkTS write before the sweep.
+/// Sweep delay for a `wry_print_*.pdf` temp file owned by a print that no
+/// longer has a live owner: a failed `create-pdf` / `print` call (no dialog or
+/// print job exists, so no print-state event will ever arrive) or a webview
+/// disposed while its print registration was still present. The ArkTS
+/// `create-pdf` operation is NOT cancelled by the
+/// bridge timeout (JS has no cooperative cancellation), and it writes
+/// `${path}.tmp.<ts>.<seq>` then commits with `renameSync(tempPath, path)` —
+/// so a late commit RE-CREATES `path` after an immediate delete and the sweep
+/// must wait for the in-flight write to settle. The 60s heavy-action budget
+/// (companion `snapshot_call_options`, plugin-webview) has already elapsed
+/// when this runs only on the TIMEOUT path (180s total there); an ArkTS quick
+/// `success:false` — or a failure that surfaces before the call even runs —
+/// fires at ~t=0, so its sweep runs ~120s past the failure. 120s in both
+/// shapes leaves a generous margin for the still-running ArkTS write before
+/// the sweep.
 const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
 
-/// Review #41: best-effort delayed sweep for the `wry_print_*.pdf` temp file
-/// of a FAILED `create-pdf` step or a FAILED `print` step (review W29-13
-/// added the print arm: a print that fails before the ArkTS `printPdf` body
-/// runs never reaches printPdf's own `unlinkSync`). The ArkTS-side
-/// `unlinkSync` lives only in
-/// `printPdf`'s cleanup, and `printPdf` is only reached by the "print" action
-/// — which the failed-create-pdf arm skips — so without this sweep a
-/// create_pdf failure (including the bridge's 60s timeout) leaves the temp
-/// file in the sandbox forever: the ArkTS op is not cancelled by the timeout
-/// and still writes the file afterwards, with nobody left to delete it.
-///
-/// Race constraint (disclosed): because that late ArkTS write RE-CREATES the
-/// file after any earlier delete, an immediate sweep would be undone — hence
-/// the delayed sweep ([`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically
-/// slow ArkTS write that settles AFTER the sweep can still recreate the file
-/// and leak it; that residual window is accepted rather than guarded (a
-/// callback-chained cleanup would need a new bridge API). The sweep is
-/// best-effort: NotFound is success, any other removal error is logged at
-/// debug level only.
-fn schedule_print_temp_cleanup(path: &str) {
+/// How long a registration counts as an in-flight print. Mirrors the
+/// ability's fixed 120s `PrintTask` listener hold (`WebviewMedia.ets`): the
+/// ability's print coordinator starts that timer when `print.print` resolves
+/// inside `printPdf` (after `handle.print` reached the ability and before it
+/// returns), drops the print task after the hold, emits no terminal
+/// print-state event, and accepts a new print for the same webview. A
+/// registration at or past this age is stale — it no longer blocks a new
+/// print and no longer shields its temp file from sweeps. The ability timer
+/// and the registration expiry can skew by the bridge round-trip, so a print
+/// accepted just before expiry can still be refused by the ability; that
+/// surfaces as a `handle.print` error and its own registration is cleaned up
+/// there.
+const PRINT_TEMP_REGISTRATION_HOLD_SECS: u64 = 120;
+
+/// Extra delay past [`PRINT_TEMP_REGISTRATION_HOLD_SECS`] before the expiry
+/// sweep of a registration that never received a terminal print-state event
+/// runs. The sweep is armed when `handle.print` returns `Ok` (after the
+/// ability started its `PrintTask` hold timer), so the grace keeps the sweep
+/// strictly behind that timer.
+const PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS: u64 = 5;
+
+/// A registered print temp path and when its registration stops being live.
+struct PrintTempRegistration {
+  path: String,
+  expires_at: std::time::Instant,
+}
+
+fn print_temp_registration_is_live(
+  expires_at: std::time::Instant,
+  now: std::time::Instant,
+) -> bool {
+  now < expires_at
+}
+
+/// Temp PDF paths owned by in-flight print dialogs, keyed by webview id. A
+/// path is registered before `handle.print` so that a terminal print-state
+/// event (`succeed`/`fail`/`cancel`) arriving early can still find and delete
+/// it; only one print is tracked per webview while its registration is live
+/// (the ability refuses a concurrent print for the same webview). The registry
+/// entry is removed by the print-state callback, by
+/// [`unregister_print_temp`] when `handle.print` fails, by
+/// [`InnerWebView::dispose_child`], or by [`expire_print_temp`]. The ability
+/// drops its `PrintTask` listeners after a fixed 120s hold without emitting a
+/// terminal event, and reports success without registering listeners when
+/// `PrintTask` has no `.on`; such a registration ages out after
+/// [`PRINT_TEMP_REGISTRATION_HOLD_SECS`]: the expiry sweep armed by
+/// [`arm_print_temp_expiry`] after `handle.print` succeeds deletes the temp
+/// file once the hold plus [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] has elapsed
+/// without a terminal event (later prints also replace it and schedule cleanup
+/// of the stale file, and disposal still takes it). A sweep never deletes a
+/// path that is still registered to a live registration.
+static PRINT_TEMP_PATHS: OnceLock<Mutex<HashMap<String, PrintTempRegistration>>> = OnceLock::new();
+
+fn print_temp_paths() -> &'static Mutex<HashMap<String, PrintTempRegistration>> {
+  PRINT_TEMP_PATHS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Record `path` as the temp file owned by `webview_id`'s in-flight print.
+/// Returns `false` without touching the existing registration when
+/// `webview_id` already has a live in-flight print; the caller must clean up
+/// `path` itself in that case. A stale registration is replaced and its old
+/// temp file is handed to the failure sweep. The caller arms the expiry sweep
+/// with [`arm_print_temp_expiry`] once `handle.print` returns `Ok`.
+fn register_print_temp(webview_id: &str, path: &str) -> bool {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let mut stale_path = None;
+  if let Some(existing) = map.get(webview_id) {
+    if print_temp_registration_is_live(existing.expires_at, std::time::Instant::now()) {
+      return false;
+    }
+    stale_path = Some(existing.path.clone());
+    map.remove(webview_id);
+  }
+  map.insert(
+    webview_id.to_string(),
+    PrintTempRegistration {
+      path: path.to_string(),
+      expires_at: std::time::Instant::now()
+        + std::time::Duration::from_secs(PRINT_TEMP_REGISTRATION_HOLD_SECS),
+    },
+  );
+  drop(map);
+  if let Some(stale) = stale_path {
+    if stale != path {
+      log::debug!(
+        "[wry] replacing stale print registration for webview '{}'; scheduling cleanup: {}",
+        webview_id,
+        stale
+      );
+      schedule_print_temp_cleanup(&stale);
+    }
+  }
+  true
+}
+
+/// Arm the expiry sweep for `webview_id`'s successful `handle.print` call.
+/// Refreshes the registration deadline from this point — the ability started
+/// its own `PrintTask` hold timer while `handle.print` was in flight — and
+/// spawns [`expire_print_temp`] for the hold plus
+/// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`]. Does nothing when the registration
+/// is already gone (a terminal print-state event arrived first, which already
+/// removed the temp file) or now belongs to a different path.
+fn arm_print_temp_expiry(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  let Some(registration) = map.get_mut(webview_id) else {
+    return;
+  };
+  if registration.path != path {
+    return;
+  }
+  registration.expires_at = std::time::Instant::now()
+    + std::time::Duration::from_secs(PRINT_TEMP_REGISTRATION_HOLD_SECS);
+  drop(map);
+  let webview_id = webview_id.to_string();
   let path = path.to_string();
+  spawn_print_temp_sweep(
+    PRINT_TEMP_REGISTRATION_HOLD_SECS + PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS,
+    "wry-print-temp-expiry",
+    Box::new(move || expire_print_temp(&webview_id, &path)),
+  );
+}
+
+/// Expiry sweep for a registration that received no terminal print-state
+/// event: drop the registry entry if it still belongs to `path` and is past
+/// its hold, then sweep the file (which skips the path if a newer print
+/// registered the same one in the meantime).
+fn expire_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map.get(webview_id).is_some_and(|registration| {
+    registration.path == path
+      && !print_temp_registration_is_live(registration.expires_at, std::time::Instant::now())
+  }) {
+    map.remove(webview_id);
+  }
+  drop(map);
+  sweep_print_temp_file(path);
+}
+
+/// Remove the registry entry for `webview_id` when it still points at `path`.
+fn unregister_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map
+    .get(webview_id)
+    .is_some_and(|registration| registration.path == path)
+  {
+    map.remove(webview_id);
+  }
+}
+
+/// Remove and return the registered temp path for `webview_id`, if any.
+fn take_print_temp_for_webview(webview_id: &str) -> Option<String> {
+  print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .remove(webview_id)
+    .map(|registration| registration.path)
+}
+
+/// Delete the temp PDF registered for `webview_id`, if any. Called by the
+/// per-controller print-state callback when the OS print job reaches a
+/// terminal state (`succeed`/`fail`/`cancel`; `block` is not terminal).
+fn cleanup_print_temp_for_webview(webview_id: &str, state: &str) {
+  if let Some(path) = take_print_temp_for_webview(webview_id) {
+    log::debug!(
+      "[wry] print job for webview '{}' reached terminal state '{}'; removing temp file: {}",
+      webview_id,
+      state,
+      path
+    );
+    remove_print_temp_file(&path);
+  }
+}
+
+/// Whether `path` is still registered to a live in-flight print.
+fn print_temp_is_active(path: &str) -> bool {
+  let now = std::time::Instant::now();
+  print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner())
+    .values()
+    .any(|registration| {
+      registration.path == path && print_temp_registration_is_live(registration.expires_at, now)
+    })
+}
+
+/// Best-effort delete of a wry-owned print temp file: NotFound is success
+/// (another cleanup got there first or the ArkTS write never happened), any
+/// other removal error is logged at debug level only.
+fn remove_print_temp_file(path: &str) {
+  match std::fs::remove_file(path) {
+    Ok(()) => {
+      log::debug!("[wry] removed print temp file: {}", path);
+    }
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+    Err(e) => {
+      log::debug!("[wry] failed to remove print temp file '{}': {}", path, e);
+    }
+  }
+}
+
+/// Spawn a detached thread that runs `sweep` after `delay_secs`.
+fn spawn_print_temp_sweep(
+  delay_secs: u64,
+  thread_name: &'static str,
+  sweep: Box<dyn FnOnce() + Send + 'static>,
+) {
   let spawned = std::thread::Builder::new()
-    .name("wry-print-temp-cleanup".into())
+    .name(thread_name.into())
     .spawn(move || {
-      std::thread::sleep(std::time::Duration::from_secs(
-        PRINT_TEMP_CLEANUP_DELAY_SECS,
-      ));
-      match std::fs::remove_file(&path) {
-        Ok(()) => {
-          log::debug!("[wry] removed orphaned print temp file: {}", path);
-        }
-        // The ArkTS op failed without writing anything (or another sweep got
-        // there first) — nothing to clean.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-          log::debug!(
-            "[wry] failed to remove orphaned print temp file '{}': {}",
-            path,
-            e
-          );
-        }
-      }
+      std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+      sweep();
     });
   if let Err(e) = spawned {
-    log::warn!("[wry] could not spawn the print temp cleanup sweep: {}", e);
+    log::warn!("[wry] could not spawn {}: {}", thread_name, e);
+  }
+}
+
+/// Delete `path` unless it is still registered to an in-flight print. A
+/// delayed sweep must never remove a file a live print dialog or spooler is
+/// still reading; the registration is removed by the terminal print-state
+/// callback, by [`unregister_print_temp`] when `handle.print` fails, by
+/// webview disposal, or by [`expire_print_temp`] after the hold has elapsed,
+/// before a sweep can win the race.
+fn sweep_print_temp_file(path: &str) {
+  if print_temp_is_active(path) {
+    log::debug!(
+      "[wry] print temp cleanup skipped: '{}' is still registered to an in-flight print",
+      path
+    );
+    return;
+  }
+  remove_print_temp_file(path);
+}
+
+/// Failure-path sweep: the `create-pdf` or `print` call failed, so no print
+/// dialog / print job exists and no print-state terminal event will arrive.
+/// The delayed delete waits for a late ArkTS `create-pdf` commit (see
+/// [`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically slow ArkTS write that
+/// settles after the sweep can still recreate the file and leak it; that
+/// residual window is accepted. Runs on every failed `PendingOp::Print`
+/// outcome:
+/// - FAILED `create-pdf` (including the bridge's 60s timeout): the ArkTS op
+///   is not cancelled by the timeout and still writes the file afterwards,
+///   so without the sweep it stays in the sandbox forever.
+/// - FAILED `print` (review W29-13): the call can fail before the ArkTS
+///   `printPdf` body runs, so nothing else ever touches the file.
+fn schedule_print_temp_cleanup(path: &str) {
+  let path = path.to_string();
+  spawn_print_temp_sweep(
+    PRINT_TEMP_CLEANUP_DELAY_SECS,
+    "wry-print-temp-cleanup",
+    Box::new(move || sweep_print_temp_file(&path)),
+  );
+}
+
+/// Disposal sweep: the webview was disposed while a print temp path was still
+/// registered, so its print-state callback is retired and no terminal event
+/// will fire. Drop the registration and schedule the failure sweep, which
+/// still skips the file if a newer print claimed the same path.
+fn schedule_print_temp_dispose_cleanup(webview_id: &str) {
+  if let Some(path) = take_print_temp_for_webview(webview_id) {
+    log::debug!(
+      "[wry] webview '{}' disposed with a print temp file still registered; scheduling cleanup: {}",
+      webview_id,
+      path
+    );
+    schedule_print_temp_cleanup(&path);
   }
 }
 
@@ -720,7 +1109,21 @@ impl PendingOp {
         }
       }
       PendingOp::SetBounds(x, y, w, h) => {
-        if let Err(e) = handle.set_bounds(x, y, w, h).await {
+        // The sentinel is wry's internal "leave unchanged" marker; never
+        // forward it to ArkTS as a real coordinate. The ability's `set_bounds`
+        // takes `Option<f64>` and treats `None` as untouched; it does not
+        // screen finite sentinel values itself.
+        let unset = |value: f64| {
+          if value == I32_MIN_SENTINEL {
+            None
+          } else {
+            Some(value)
+          }
+        };
+        if let Err(e) = handle
+          .set_bounds(unset(x), unset(y), unset(w), unset(h))
+          .await
+        {
           log::warn!("[wry] pending set_bounds failed: {}", e);
         }
       }
@@ -742,28 +1145,55 @@ impl PendingOp {
       PendingOp::Print(path) => {
         if let Err(e) = handle.create_pdf(&path, None).await {
           log::warn!("[wry] pending create_pdf failed: {}", e);
-          // Review #41: the failed create-pdf arm skips `print`, which is the
-          // only path that schedules the ArkTS-side temp-file cleanup — and
-          // the ArkTS create-pdf op keeps running past this failure (bridge
-          // timeouts do not cancel it) and still writes the file. Schedule
-          // the delayed best-effort sweep so the temp file does not stay in
-          // the sandbox forever.
+          // Review #41: the failed create-pdf arm skips `print`, and the
+          // ArkTS create-pdf op keeps running past this failure (bridge
+          // timeouts do not cancel it) and still writes the file. No dialog
+          // opens, so no print-state event will arrive: use the delayed
+          // failure sweep.
           schedule_print_temp_cleanup(&path);
-        } else if let Err(e) = handle.print(&path).await {
-          log::warn!("[wry] pending print failed: {}", e);
-          // Review W29-13: the print call can fail BEFORE the ArkTS
-          // `printPdf` body runs — an inactive bridge context, a disposed
-          // surface, or a transport failure (any failure that surfaces
-          // before the ArkTS body executes; the current ability head's
-          // printPdf does not consult a controller entry, so a controller
-          // race is not one of them) — and that
-          // failure path never reaches printPdf's own `unlinkSync`, so the
-          // temp PDF would leak exactly like the create-pdf arm above. When
-          // printPdf DID run and failed, its cleanup already removed the
-          // file and this sweep is a harmless no-op (NotFound = success);
-          // when a print is still in flight elsewhere the 120s settle
-          // window covers it.
-          schedule_print_temp_cleanup(&path);
+        } else {
+          // Register before `print`: the print call returns as soon as the
+          // dialog opens, and a terminal print-state event (`succeed`/`fail`/
+          // `cancel`) may arrive before this task resumes. The ability's
+          // `printPdf` treats the path as caller-owned and never deletes it,
+          // and refuses a concurrent print for the same webview; if this
+          // webview already has a live registration, skip the call and leave
+          // the existing print untouched, sweeping only the unused new temp
+          // file. A stale registration (past the ability's 120s listener hold)
+          // is replaced by `register_print_temp`.
+          let webview_id = handle.id().to_string();
+          if !register_print_temp(&webview_id, &path) {
+            log::warn!(
+              "[wry] pending print skipped: webview '{}' already has an in-flight print",
+              webview_id
+            );
+            // Skip the sweep when the new path collides with the live one
+            // (same-millisecond temp names): that file belongs to the
+            // in-flight print, not to this unused temp.
+            if !print_temp_is_active(&path) {
+              schedule_print_temp_cleanup(&path);
+            }
+          } else if let Err(e) = handle.print(&path).await {
+            log::warn!("[wry] pending print failed: {}", e);
+            // Review W29-13: the print call can fail BEFORE the ArkTS
+            // `printPdf` body runs — an inactive bridge context, a disposed
+            // surface, or a transport failure. No dialog opens, so drop the
+            // registration and fall back to the delayed failure sweep.
+            unregister_print_temp(&webview_id, &path);
+            schedule_print_temp_cleanup(&path);
+          } else {
+            // On success the dialog is open and the print-state callback
+            // removes the temp file on a terminal state
+            // (`succeed`/`fail`/`cancel`). The ability drops its PrintTask
+            // listeners after a fixed 120s hold without emitting an event (and
+            // reports success without listeners when PrintTask has no `.on`),
+            // so a print without a terminal event ages out after
+            // `PRINT_TEMP_REGISTRATION_HOLD_SECS`; the expiry sweep armed here
+            // deletes its temp file after the hold plus grace. Disposal still
+            // takes the registration and schedules cleanup, and a later print
+            // replaces a stale one.
+            arm_print_temp_expiry(&webview_id, &path);
+          }
         }
       }
       PendingOp::Eval(js, callback) => {
@@ -933,8 +1363,9 @@ pub(crate) struct InnerWebView {
   /// setters only (`zoom` / `zoomIn` ×1.25 / `zoomOut` ×0.8) — so the
   /// current level has to be tracked cache-on-set. Drift disclosure (the
   /// same class the 2026-11-12 model had): ArkWeb-native zoom paths outside
-  /// wry — pinch gestures and the engine-native Ctrl+=/- accelerators —
-  /// change the actual level without touching this model, so a programmatic
+  /// wry — pinch gestures, and on APIs below 22 the engine's Ctrl+=/-
+  /// accelerators (API 22+ pins them off) — change the actual level without
+  /// touching this model, so a programmatic
   /// zoom issued after a native zoom computes its factor against a stale
   /// baseline. A dispatch failure never writes the model (the op never
   /// entered the queue — review W29R-8 removed the rollback window), but
@@ -955,9 +1386,9 @@ pub(crate) struct InnerWebView {
   #[cfg(any(debug_assertions, feature = "devtools"))]
   devtools_open: Arc<AtomicBool>,
   /// #188: the creation-time incognito flag (`WebViewAttributes.incognito`).
-  /// The main-thread `cookies_for_url` sync bridge is id-less, so the store
-  /// selector has to travel with the caller -- retained here and passed to
-  /// `cookies_for_url_on_main_thread(url, incognito)`.
+  /// The main-thread `cookies_for_url` path reads the ArkWeb `CookieManager`
+  /// natively, and the store selector has to travel with the caller --
+  /// retained here and passed to `fetch_cookies_sync(url, incognito, ...)`.
   incognito: bool,
   // #189: the `is_child` field was removed -- disposal is now unified for main
   // and child webviews ([`InnerWebView::dispose_child`]); child-only behavior
@@ -1338,6 +1769,11 @@ impl InnerWebView {
         "BridgeRuntime not provided — call with_bridge_runtime() on the builder".into(),
       )
     })?;
+    if bridge_runtime.is_closed() {
+      return Err(Error::OpenHarmonyInitError(
+        "BridgeRuntime is closed — obtain a fresh runtime from the active session".into(),
+      ));
+    }
 
     log::info!(
       "[WRY OHOS] build: use_https={}, drag_drop_overlay={}, custom_protocols={}",
@@ -1346,7 +1782,25 @@ impl InnerWebView {
       custom_protocols.len()
     );
 
-    let client = WebviewClient::from_bridge(bridge_runtime);
+    // Build the client from the runtime supplied on the builder and the
+    // plugin instance registered on the active session (ability #150 scopes
+    // plugin state per session). SYNC_APP only locates the app handle for
+    // plugin lookup and the later sync paths.
+    let app = SYNC_APP.get().ok_or_else(|| {
+      Error::OpenHarmonyInitError(
+        "OHOS app not initialized — call wry::set_ohos_app before building a webview".into(),
+      )
+    })?;
+    let webview_plugin = app
+      .registered_plugin::<WebviewBridgePlugin>()
+      .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?
+      .ok_or_else(|| {
+        Error::OpenHarmonyInitError(
+          "WebView plugin is not registered on the active bridge session".into(),
+        )
+      })?;
+    let client = WebviewClient::from_plugin(bridge_runtime, &webview_plugin)
+      .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?;
     let runtime = BridgeExecutor::new();
 
     // State shared with callbacks
@@ -1367,24 +1821,13 @@ impl InnerWebView {
       callbacks_builder = callbacks_builder.on_navigation_request(move |req| !(handler.0)(req.url));
     }
 
-    // Close-window requests (review #6): deliberately NOT registered. The
-    // shared builder does expose `on_close_window`, but from ArkWeb that Rust
-    // callback is unreachable: the plugin's `handleLoadIntercept` consumes
-    // `http://close-window.invalid` navigations before the generic
-    // `onNavigationRequest` bridge call — the only path that fires the Rust
-    // close-window routing — so a wry-side registration would be a dead
-    // closure whose only observable effect is flipping the create-time
-    // `navigationIntercept` flag (an extra synchronous bridge round trip per
-    // navigation, zero behavior change). What actually works is ArkTS-side:
-    // webviews bound to an OS sub-window (`window_id > 0`, see
-    // `WebViewBuilderExtOhos::with_window_id`) get the plugin's close-window
-    // handler, which notifies the runtime close flow (a vetoable
-    // CloseRequested). For `window_id = 0` webviews the navigation is
-    // intercepted and swallowed with no effect; surfacing a close request to
-    // wry consumers would need both a plugin-side handler for windowless
-    // webviews and a cross-platform `WebViewAttributes` field wry does not
-    // have (webview2's unconditional `window.close` → `DestroyWindow` parity
-    // is therefore not reachable on this backend). Disclosed, not fixed here.
+    // No page-close callback is registered: wry has no cross-platform
+    // `window.close` handler field, the OpenHarmony webview plugin no longer
+    // intercepts a close convention URL, and wry does not register the
+    // plugin's `windowExit` callback. Embedding runtimes that want a
+    // page-triggered close implement it themselves, for example by routing a
+    // convention URL inside `with_navigation_handler` into their vetoable
+    // close workflow.
 
     // Title change handler
     if let Some(document_title_changed_handler) = document_title_changed_handler {
@@ -1396,7 +1839,8 @@ impl InnerWebView {
 
     // Scale-change diagnostic (debug builds only, review #13): ArkWeb's
     // `onScaleChange` fires for every zoom change source — programmatic
-    // `zoom()`, pinch, engine-native Ctrl+=/- — and is the ONLY observable
+    // `zoom()`, pinch, and (on APIs below 22) the engine's Ctrl+=/- combo
+    // zoom — and is the ONLY observable
     // of the webview's actual zoom level: ArkWeb exposes no zoom getter,
     // and `zoom()` applies a deterministic multiplicative factor whose
     // landing level depends on the current scale (see
@@ -1458,6 +1902,8 @@ impl InnerWebView {
         WebviewDownloadStartResponse {
           allow,
           temp_path: path.to_str().map(|s| s.to_string()),
+          // Decided synchronously here, so the download may start immediately.
+          defer_start: None,
         }
       });
     }
@@ -1492,6 +1938,17 @@ impl InnerWebView {
       url_cache_end.lock().unwrap().clone_from(&event.url);
       if let Some(handler) = &on_page_load_end {
         (handler.0)(PageLoadEvent::Finished, event.url);
+      }
+    });
+
+    // Print-job terminal states: delete the temp PDF owned by the in-flight
+    // print of this controller once the OS print job reaches a terminal state.
+    // `block` is not a terminal state. The registration happens in
+    // `PendingOp::Print` before `handle.print` returns.
+    let print_webview_id = id.clone();
+    callbacks_builder = callbacks_builder.on_print_state(move |event| {
+      if matches!(event.state.as_str(), "succeed" | "fail" | "cancel") {
+        cleanup_print_temp_for_webview(&print_webview_id, &event.state);
       }
     });
 
@@ -1602,7 +2059,7 @@ impl InnerWebView {
     }
 
     callbacks_builder
-      .build()
+      .build(&client)
       .map_err(|e| Error::OpenHarmonyInitError(e.to_string()))?;
 
     // 3. Register IPC handler via WebviewJavascriptProxyBuilder (before create)
@@ -1631,7 +2088,7 @@ impl InnerWebView {
           let request = Request::builder().uri(uri).body(message).unwrap();
           (handler.0)(request);
         })
-        .build()
+        .build(&client)
         .map_err(|e| Error::OpenHarmonyWebviewError(format!("Failed to register IPC proxy: {}", e)))
         // Review #2: the callbacks bundle is already registered at this
         // point and the async create (with its Err-arm rollback) was never
@@ -1792,19 +2249,21 @@ impl InnerWebView {
         // `WebviewStyle.visible` wire field (zero NAPI change); the ArkTS
         // receiver treats `true`/unset identically.
         visible: Some(visible),
-        // #188 (design D9): forward the incognito flag through the new
-        // `WebviewStyle.incognito` wire field (Option<bool>,
-        // skip-serialized): `true` maps to `Some(true)` -- the ArkTS receiver
-        // passes `incognitoMode: true` as a `Web({...})` constructor option
-        // (`WebOptions.incognitoMode`, d.ts first doc block @since 11) and
-        // carries the flag to the cookie sync bridge as its third parameter;
-        // the default `false` stays `None`, keeping the payload byte-identical
-        // to the pre-#188 wire (zero change for existing apps).
-        incognito: incognito.then_some(true),
+        // #188 (design D9): the incognito flag travels on the create request
+        // (`WebviewCreateRequest.incognito`), not on the style: the ArkTS
+        // receiver passes `incognitoMode: true` as a `Web({...})` constructor
+        // option (`WebOptions.incognitoMode`, d.ts first doc block @since 11)
+        // and the Rust handle keeps the flag for native CookieManager reads.
+        // Setting it only when requested keeps the default `false` payload
+        // byte-identical to the pre-#188 wire.
         ..Default::default()
       })
       .initialization_scripts(merged_scripts)
       .transparent(transparent);
+
+    if incognito {
+      create_req = create_req.incognito(true);
+    }
 
     // Set url or html. `url` wins when both are provided — the documented
     // cross-platform contract (`WebViewAttributes::html`: "This will be
@@ -2017,9 +2476,13 @@ impl InnerWebView {
     // the builder default (logical origin + 200x200). The create-request
     // style write above does run `initial_bounds` through
     // `geometry_to_logical_vp` / `size_to_logical_vp` first (like the
-    // set_bounds path), so the wire carries the vp-converted request; what
-    // it does not apply is the sentinel merge screening above - the ArkTS
-    // render layer does its own sentinel skipping.
+    // set_bounds path), so the wire carries the vp-converted request. Unlike
+    // `PendingOp::SetBounds`, that style write does not translate sentinel
+    // components to `None`, and the ability's create contract does not screen
+    // sentinel values either: a direct wry caller that hands `with_bounds`
+    // sentinel components at creation would send them as real coordinates.
+    // tauri-runtime-wry never does (creation bounds are full geometry), so
+    // this is a disclosed limitation of the direct-wry surface only.
     //
     // Execution model (PR#26 review round 3): this seed merge runs
     // synchronously in the builder body, NOT as part of the spawned create
@@ -2129,7 +2592,7 @@ impl InnerWebView {
   // Pattern C: cached, with a main-thread synchronous refresh (#192).
   pub fn url(&self) -> Result<String> {
     url_with_main_thread_refresh(
-      openharmony_ability::main_thread_status(),
+      ohos_main_thread_status(),
       &self.id,
       &self.url_cache,
     )
@@ -2366,7 +2829,7 @@ impl InnerWebView {
     // residual staleness window there is the navigation-start → page-begin
     // gap, same as before.
     let url = url_with_main_thread_refresh(
-      openharmony_ability::main_thread_status(),
+      ohos_main_thread_status(),
       &self.id,
       &self.url_cache,
     )?;
@@ -2388,7 +2851,7 @@ impl InnerWebView {
         // Worker / Uninitialized keep the cache-only behavior (no bridge
         // touch), the same arms `url()` documents.
         let current_url = url_with_main_thread_refresh(
-          openharmony_ability::main_thread_status(),
+          ohos_main_thread_status(),
           &self.id,
           &self.url_cache,
         )?;
@@ -2423,33 +2886,28 @@ impl InnerWebView {
   }
 
   pub fn cookies_for_url(&self, url: &str) -> Result<Vec<Cookie<'static>>> {
-    // Thread classification uses the authoritative render-entry signal from
-    // openharmony-ability (the XComponent render entry records the NAPI main
-    // thread), NOT the id of the thread that built the first webview — a
-    // direct-wry embedder can build the first webview on a worker, which the
-    // old first-construction heuristic would then misrecord as main forever
-    // (issue #145).
-    match openharmony_ability::main_thread_status() {
+    // Thread classification uses the live bridge session's own main-thread id
+    // ([`ohos_main_thread_status`]), NOT the id of the thread that built the
+    // first webview — a direct-wry embedder can build the first webview on a
+    // worker, which the old first-construction heuristic would then misrecord
+    // as main forever (issue #145).
+    match ohos_main_thread_status() {
       MainThreadStatus::Main => {
         // Main thread: the async bridge is unusable here — its TSFN response
         // needs this very thread to pump, so blocking on it would deadlock.
-        // Fetch synchronously through the dedicated `ohos.webview-cookie`
-        // MainThreadSync plugin (ArkTS `fetchCookieSync`) instead. Returns
-        // the real cookies rather than the old silent empty (issue #110).
-        // #188: the incognito flag rides along -- the sync request is
-        // id-less, so without it the ArkTS side could only ever read the
-        // default store and an incognito webview's main-thread probe would
-        // silently observe non-incognito cookies.
+        // Read the ArkWeb `CookieManager` natively instead
+        // (`fetch_cookies_sync`; no bridge round trip, no `Env`). Returns the
+        // real cookies rather than the old silent empty (issue #110).
+        // #188: the incognito flag rides along — the native read takes the
+        // store selector explicitly, so an incognito webview's main-thread
+        // probe observes the ephemeral store's cookies.
         let cookie_str =
-          openharmony_ability_plugin_webview::cookies_for_url_on_main_thread(
-            url,
-            self.incognito,
-          )
-          .map_err(|e| {
-            Error::OpenHarmonyWebviewError(format!(
-              "cookies_for_url (main-thread sync bridge): {e}"
-            ))
-          })?;
+          openharmony_ability_plugin_webview::fetch_cookies_sync(url, self.incognito, false)
+            .map_err(|e| {
+              Error::OpenHarmonyWebviewError(format!(
+                "cookies_for_url (native cookie manager): {e}"
+              ))
+            })?;
         Ok(parse_cookie_string(&cookie_str))
       }
       MainThreadStatus::Worker => {
@@ -2487,14 +2945,15 @@ impl InnerWebView {
           .map_err(|e| Error::OpenHarmonyWebviewError(format!("cookies_for_url: {e}")))?;
         Ok(parse_cookie_string(&cookie_str))
       }
-      // The render entry has not run yet, so we cannot prove which thread we
-      // are on. The async branch's blocking wait is only safe once the real
-      // main thread is known to pump the TSFN response; instead of gambling
-      // on a 3s freeze (the failure mode the old heuristic could hit on
-      // issue #145), fail fast with an explicit error. Once `render()` runs
-      // this state disappears for the rest of the process lifetime.
+      // No active bridge session yet (or the app handle was never installed
+      // by the embedding runtime), so we cannot prove which thread we are on.
+      // The async branch's blocking wait is only safe once the real main
+      // thread is known to pump the TSFN response; instead of gambling on a
+      // 3s freeze (the failure mode the old heuristic could hit on issue
+      // #145), fail fast with an explicit error. Once the session begins this
+      // state disappears.
       MainThreadStatus::Uninitialized => Err(Error::OpenHarmonyWebviewError(
-        "cookies_for_url: main-thread env not initialized (XComponent render entry not yet run); cannot classify caller thread"
+        "cookies_for_url: no active OHOS bridge session (or wry::set_ohos_app was not called during setup); cannot classify caller thread"
           .into(),
       )),
     }
@@ -2630,14 +3089,15 @@ impl InnerWebView {
   /// request with explicit bounds renders the webview at the requested size
   /// (not inflated to the container; the style write is child-only: a MAIN
   /// create never carries bounds, even with `with_bounds`), and a runtime
-  /// `set_bounds` applies position AND size for a full request and skips
-  /// `i32::MIN` sentinel components on partial requests -- a SetSize-shaped
+  /// `set_bounds` applies position AND size for a full request and leaves
+  /// components untouched when `PendingOp::SetBounds` translates them from
+  /// `i32::MIN` sentinels to `None` on partial requests -- a SetSize-shaped
   /// partial applies size only, still flipping a natural-layout (bounds-less)
   /// webview away from container following; a SetPosition-shaped first
-  /// request (size pair = `i32::MIN` sentinel, skipped by this render layer)
-  /// leaves natural layout in place. A bounds-less webview keeps natural
-  /// layout: the wrapper renders at "100%" and follows window resizes through
-  /// container layout.
+  /// request (size pair = `i32::MIN` sentinel, translated to `None`) leaves
+  /// natural layout in place. A bounds-less webview keeps natural layout: the
+  /// wrapper renders at "100%" and follows window resizes through container
+  /// layout.
   pub fn bounds(&self) -> Result<Rect> {
     Ok(*self.bounds_cache.lock().unwrap())
   }
@@ -2729,6 +3189,10 @@ impl InnerWebView {
           e
         );
       }
+      // The print-state callback is retired with the controller, so a print
+      // temp file still registered for this webview would otherwise never be
+      // cleaned up.
+      schedule_print_temp_dispose_cleanup(&self.id);
     }
   }
 
@@ -3940,11 +4404,12 @@ mod tests {
   }
 
   /// Gate F6 (round 2): a Physical sentinel component maps 1:1 onto the
-  /// sentinel LOGICAL value instead of being divided by vp - the ArkTS render
-  /// layer screens logical values by exact sentinel equality, and a blind
-  /// division would destroy that exact value and apply the sentinel as a real
-  /// position. Real components still convert normally, and Logical sentinels
-  /// pass through unchanged. PhysicalSize has no sentinel arm: its u32
+  /// sentinel LOGICAL value instead of being divided by vp - wry's cache
+  /// merge and `PendingOp::SetBounds` screen logical values by exact sentinel
+  /// equality (the latter translating them to `None` before the ability
+  /// call), and a blind division would destroy that exact value and apply the
+  /// sentinel as a real position. Real components still convert normally, and
+  /// Logical sentinels pass through unchanged. PhysicalSize has no sentinel arm: its u32
   /// components can never equal the negative sentinel (documented on
   /// `size_to_logical_vp`).
   /// # Brief: 1) convert Physical(i32::MIN, 100) at vp=1.9 and assert the
@@ -4452,8 +4917,9 @@ mod tests {
   /// with only real values is replaced; a full request still replaces the
   /// cache wholesale (the pre-fix behavior must survive for full writes).
   /// Gate F5 (round 2): the merge is per COMPONENT - a mixed partial applies
-  /// its real component while keeping the sentinel one, matching the ArkTS
-  /// render granularity.
+  /// its real component while keeping the sentinel one, matching the ability
+  /// `set_bounds` wire granularity (`PendingOp::SetBounds` translates sentinel
+  /// components to `None`, which leaves that component untouched).
   /// # Brief: 1) seed the cache with the builder-default placeholder 2) merge
   /// a SetSize-shaped partial (sentinel position pair) 3) assert no -2^31
   /// component, preserved position, applied size 4) merge a SetPosition-shaped
@@ -4509,9 +4975,9 @@ mod tests {
     assert_eq!(h, 240.0, "sentinel size keeps the cached value");
 
     // Gate F5 (round 2): a mixed partial updates per COMPONENT, matching the
-    // ArkTS render granularity - the sentinel x keeps the cached value while
-    // the real y of the same request is applied (the whole-axis merge would
-    // have discarded the real y).
+    // ability set_bounds wire granularity - the sentinel x keeps the cached
+    // value while the real y of the same request is applied (the whole-axis
+    // merge would have discarded the real y).
     merge_bounds_into_cache(
       &mut cache,
       Rect {
@@ -5270,5 +5736,165 @@ mod tests {
       Some(""),
       "non-UTF-8 values degrade to the empty string (pre-existing behavior)"
     );
+  }
+
+  // Review W31-3: print temp-file cleanup respects active print registrations.
+
+  #[test]
+  fn ut_print_temp_sweep_skips_active_registration_and_terminal_cleanup_removes() {
+    let path = std::env::temp_dir().join(format!(
+      "wry_print_ut_sweep_{}.pdf",
+      std::process::id()
+    ));
+    let path_string = path.to_string_lossy().to_string();
+    let webview_id = format!("ut-print-sweep-{}", std::process::id());
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path_string));
+    assert!(print_temp_is_active(&path_string));
+
+    // A sweep must not delete a path still registered to an in-flight print.
+    sweep_print_temp_file(&path_string);
+    assert!(path.exists());
+
+    // The terminal print-state callback unregisters and removes the file.
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!print_temp_is_active(&path_string));
+    assert!(!path.exists());
+
+    // Once unregistered, the failure sweep removes the file.
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    sweep_print_temp_file(&path_string);
+    assert!(!path.exists());
+  }
+
+  #[test]
+  fn ut_print_temp_dispose_takes_registration_once() {
+    let path = std::env::temp_dir()
+      .join(format!(
+        "wry_print_ut_dispose_{}.pdf",
+        std::process::id()
+      ))
+      .to_string_lossy()
+      .to_string();
+    let webview_id = format!("ut-print-dispose-{}", std::process::id());
+
+    assert!(register_print_temp(&webview_id, &path));
+    assert_eq!(take_print_temp_for_webview(&webview_id).as_deref(), Some(path.as_str()));
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+  }
+
+  #[test]
+  fn ut_print_temp_register_refuses_concurrent_print_for_same_webview() {
+    let webview_id = format!("ut-print-concurrent-{}", std::process::id());
+    let first = format!("{}-first.pdf", webview_id);
+    let second = format!("{}-second.pdf", webview_id);
+
+    assert!(register_print_temp(&webview_id, &first));
+    assert!(!register_print_temp(&webview_id, &second));
+    assert!(print_temp_is_active(&first));
+    assert!(!print_temp_is_active(&second));
+
+    // The refused print's registration attempt must not have disturbed the
+    // in-flight one; terminal cleanup still finds and removes it.
+    cleanup_print_temp_for_webview(&webview_id, "cancel");
+    assert!(!print_temp_is_active(&first));
+  }
+
+  #[test]
+  fn ut_print_temp_registration_ages_out_after_ability_hold() {
+    let now = std::time::Instant::now();
+    let expires_at =
+      now + std::time::Duration::from_secs(PRINT_TEMP_REGISTRATION_HOLD_SECS);
+    assert!(print_temp_registration_is_live(
+      expires_at,
+      expires_at - std::time::Duration::from_secs(1)
+    ));
+    assert!(!print_temp_registration_is_live(expires_at, expires_at));
+
+    let webview_id = format!("ut-print-expire-{}", std::process::id());
+    let first = format!("{}-first.pdf", webview_id);
+    let second = format!("{}-second.pdf", webview_id);
+    assert!(register_print_temp(&webview_id, &first));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        // `Instant::now()` is monotonic non-decreasing, so a deadline of
+        // "now" is already reached for any later liveness check.
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    // A stale registration neither shields its file nor blocks a new print.
+    assert!(!print_temp_is_active(&first));
+    assert!(register_print_temp(&webview_id, &second));
+    assert!(print_temp_is_active(&second));
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!print_temp_is_active(&second));
+  }
+
+  #[test]
+  fn ut_print_temp_expiry_sweep_removes_file_without_terminal_event() {
+    let webview_id = format!("ut-print-expiry-{}", std::process::id());
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_expiry_{}.pdf", std::process::id()))
+      .to_string_lossy()
+      .to_string();
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path));
+    // A sweep or expiry firing before the hold elapses leaves the live
+    // print's file and registration alone.
+    sweep_print_temp_file(&path);
+    expire_print_temp(&webview_id, &path);
+    assert!(std::path::Path::new(&path).exists());
+    assert_eq!(take_print_temp_for_webview(&webview_id).as_deref(), Some(path.as_str()));
+    assert!(register_print_temp(&webview_id, &path));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    expire_print_temp(&webview_id, &path);
+    assert!(!std::path::Path::new(&path).exists());
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+  }
+
+  #[test]
+  fn ut_print_temp_arm_expiry_refreshes_deadline_and_ignores_cleaned_print() {
+    let webview_id = format!("ut-print-arm-{}", std::process::id());
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_arm_{}.pdf", std::process::id()))
+      .to_string_lossy()
+      .to_string();
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&webview_id, &path));
+    {
+      let mut map = print_temp_paths()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+      if let Some(registration) = map.get_mut(&webview_id) {
+        // Simulate a slow `handle.print`: the pre-print deadline is about to
+        // lapse, and arming after success must push it out again.
+        registration.expires_at = std::time::Instant::now();
+      }
+    }
+    arm_print_temp_expiry(&webview_id, &path);
+    assert!(print_temp_is_active(&path));
+
+    // A terminal event before the armed sweep fires removes both the file and
+    // the registration; arming again must not resurrect an entry.
+    cleanup_print_temp_for_webview(&webview_id, "succeed");
+    assert!(!std::path::Path::new(&path).exists());
+    arm_print_temp_expiry(&webview_id, &path);
+    assert!(!print_temp_is_active(&path));
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
   }
 }
