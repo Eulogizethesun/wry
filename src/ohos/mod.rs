@@ -738,15 +738,18 @@ const PRINT_TEMP_REGISTRATION_HOLD_SECS: u64 = 120;
 const PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS: u64 = 5;
 
 /// Backstop delay before a temp file that may still be open in the system
-/// print dialog is deleted without a terminal print-state event. The
-/// ability's 120s hold only drops its `PrintTask` listeners; it does not
-/// close the dialog or cancel the task, and the system print UI keeps reading
-/// the PDF URI while the dialog stays open. The same applies to a webview
-/// disposed while its dialog is open, to a stale registration replaced by a
-/// newer print, and to a `handle.print` failure that timed out before a late
-/// ArkTS `printPdf` opened the dialog. Such files are therefore kept for this
-/// much longer backstop (30 minutes) and only deleted sooner by a terminal
-/// print-state event (`succeed`/`fail`/`cancel`).
+/// print dialog is deleted. The ability's 120s hold only drops its
+/// `PrintTask` listeners; it does not close the dialog or cancel the task, and
+/// the system print UI keeps reading the PDF URI while the dialog stays open.
+/// The same applies to a webview disposed while its dialog is open, to a
+/// stale registration replaced by a newer print, and to a `handle.print`
+/// failure that timed out before a late ArkTS `printPdf` opened the dialog.
+/// Such files are therefore kept for this much longer backstop (30 minutes).
+/// A terminal print-state event (`succeed`/`fail`/`cancel`) deletes the file
+/// sooner only if it arrives while the registration is still present (before
+/// [`expire_print_temp`] drops it, about 125s after `handle.print` returned
+/// `Ok`); a terminal event arriving later finds no registration, and the
+/// backstop sweep deletes the file at the deadline.
 const PRINT_TEMP_DIALOG_BACKSTOP_SECS: u64 = 30 * 60;
 
 /// A registered print temp path and when its registration stops being live.
@@ -865,10 +868,12 @@ fn register_print_temp(webview_id: &str, path: &str) -> bool {
 /// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] (drops the registry entry so a
 /// later print is not blocked, without touching the file), and spawns
 /// [`backstop_print_temp`] for [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`] (deletes
-/// the file if no terminal print-state event arrived and the dialog may have
-/// been left open). Does nothing when the registration is already gone (a
-/// terminal print-state event arrived first, which already removed the temp
-/// file) or now belongs to a different path.
+/// the file at the backstop deadline unless a newer print registered it live;
+/// the dialog may have been left open, and a terminal print-state event
+/// arriving after the expiry sweep dropped the entry finds no registration).
+/// Does nothing when the registration is already gone (a terminal print-state
+/// event arrived first, which already removed the temp file) or now belongs
+/// to a different path.
 fn arm_print_temp_expiry(webview_id: &str, path: &str) {
   let mut map = print_temp_paths()
     .lock()
@@ -903,8 +908,7 @@ fn arm_print_temp_expiry(webview_id: &str, path: &str) {
 /// Expiry sweep for a registration that received no terminal print-state
 /// event: drop the registry entry if it still belongs to `path` and is past
 /// its hold. The temp file itself is kept — the ability's hold does not close
-/// the print dialog — and is left to [`backstop_print_temp`] or to a later
-/// terminal print-state event.
+/// the print dialog — and is left to [`backstop_print_temp`].
 fn expire_print_temp(webview_id: &str, path: &str) {
   let mut map = print_temp_paths()
     .lock()
@@ -917,13 +921,14 @@ fn expire_print_temp(webview_id: &str, path: &str) {
   }
 }
 
-/// Backstop sweep for a temp file that may still be open in the system print
-/// dialog: no terminal print-state event arrived before the long backstop,
-/// the webview was disposed while the print was registered, `handle.print`
-/// failed after possibly opening the dialog late, or a stale registration was
-/// replaced by a newer print. Drops the registry entry if it still belongs to
-/// `path`, then runs the guarded sweep (which skips the path if a newer print
-/// registered it in the meantime).
+/// Backstop sweep armed by [`arm_print_temp_expiry`] for a successful
+/// `handle.print`: runs at the [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`] deadline
+/// whether or not a terminal print-state event arrived — a terminal event
+/// only deletes the file sooner while the registration is still present, and
+/// once [`expire_print_temp`] has dropped the entry a late terminal event
+/// finds nothing, so the file stays until this sweep. Drops the registry entry
+/// if it still belongs to `path`, then runs the guarded sweep (which skips
+/// the path if a newer print registered it in the meantime).
 fn backstop_print_temp(webview_id: &str, path: &str) {
   let mut map = print_temp_paths()
     .lock()
