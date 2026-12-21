@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 
 use super::WebViewAttributes;
@@ -697,10 +697,10 @@ enum PendingOp {
   SetDevtools(Arc<AtomicBool>),
 }
 
-/// Sweep delay for a `wry_print_*.pdf` temp file owned by a print that no
-/// longer has a live owner: a failed `create-pdf` / `print` call (no dialog or
-/// print job exists, so no print-state event will ever arrive) or a webview
-/// disposed while its print registration was still present. The ArkTS
+/// Sweep delay for a `wry_print_*.pdf` temp file that was never opened in a
+/// print dialog: a failed `create-pdf` call (no dialog or print job exists, so
+/// no print-state event will ever arrive) or an unused temp file from a print
+/// skipped because the webview already had an in-flight print. The ArkTS
 /// `create-pdf` operation is NOT cancelled by the
 /// bridge timeout (JS has no cooperative cancellation), and it writes
 /// `${path}.tmp.<ts>.<seq>` then commits with `renameSync(tempPath, path)` —
@@ -718,7 +718,7 @@ const PRINT_TEMP_CLEANUP_DELAY_SECS: u64 = 120;
 /// ability's fixed 120s `PrintTask` listener hold (`WebviewMedia.ets`): the
 /// ability's print coordinator starts that timer when `print.print` resolves
 /// inside `printPdf` (after `handle.print` reached the ability and before it
-/// returns), drops the print task after the hold, emits no terminal
+/// returns), drops the print task listeners after the hold, emits no terminal
 /// print-state event, and accepts a new print for the same webview. A
 /// registration at or past this age is stale — it no longer blocks a new
 /// print and no longer shields its temp file from sweeps. The ability timer
@@ -732,8 +732,22 @@ const PRINT_TEMP_REGISTRATION_HOLD_SECS: u64 = 120;
 /// sweep of a registration that never received a terminal print-state event
 /// runs. The sweep is armed when `handle.print` returns `Ok` (after the
 /// ability started its `PrintTask` hold timer), so the grace keeps the sweep
-/// strictly behind that timer.
+/// strictly behind that timer. The expiry sweep only drops the registry entry
+/// (so a later print for the same webview is not blocked); it does not delete
+/// the temp file — see [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`].
 const PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS: u64 = 5;
+
+/// Backstop delay before a temp file that may still be open in the system
+/// print dialog is deleted without a terminal print-state event. The
+/// ability's 120s hold only drops its `PrintTask` listeners; it does not
+/// close the dialog or cancel the task, and the system print UI keeps reading
+/// the PDF URI while the dialog stays open. The same applies to a webview
+/// disposed while its dialog is open, to a stale registration replaced by a
+/// newer print, and to a `handle.print` failure that timed out before a late
+/// ArkTS `printPdf` opened the dialog. Such files are therefore kept for this
+/// much longer backstop (30 minutes) and only deleted sooner by a terminal
+/// print-state event (`succeed`/`fail`/`cancel`).
+const PRINT_TEMP_DIALOG_BACKSTOP_SECS: u64 = 30 * 60;
 
 /// A registered print temp path and when its registration stops being live.
 struct PrintTempRegistration {
@@ -748,6 +762,36 @@ fn print_temp_registration_is_live(
   now < expires_at
 }
 
+/// Build the temp PDF path for one `print()` call. The name includes the
+/// process id, a sanitized webview id, the millisecond timestamp and a
+/// process-wide sequence number so concurrent prints (including two webviews
+/// in the same millisecond) never share a temp file.
+fn print_temp_path(webview_id: &str) -> std::path::PathBuf {
+  static PRINT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+  let seq = PRINT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+  let millis = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_millis())
+    .unwrap_or(0);
+  let safe_id: String = webview_id
+    .chars()
+    .map(|c| {
+      if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+        c
+      } else {
+        '_'
+      }
+    })
+    .collect();
+  std::env::temp_dir().join(format!(
+    "wry_print_{}_{}_{}_{}.pdf",
+    std::process::id(),
+    safe_id,
+    millis,
+    seq
+  ))
+}
+
 /// Temp PDF paths owned by in-flight print dialogs, keyed by webview id. A
 /// path is registered before `handle.print` so that a terminal print-state
 /// event (`succeed`/`fail`/`cancel`) arriving early can still find and delete
@@ -759,12 +803,14 @@ fn print_temp_registration_is_live(
 /// drops its `PrintTask` listeners after a fixed 120s hold without emitting a
 /// terminal event, and reports success without registering listeners when
 /// `PrintTask` has no `.on`; such a registration ages out after
-/// [`PRINT_TEMP_REGISTRATION_HOLD_SECS`]: the expiry sweep armed by
-/// [`arm_print_temp_expiry`] after `handle.print` succeeds deletes the temp
-/// file once the hold plus [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] has elapsed
-/// without a terminal event (later prints also replace it and schedule cleanup
-/// of the stale file, and disposal still takes it). A sweep never deletes a
-/// path that is still registered to a live registration.
+/// [`PRINT_TEMP_REGISTRATION_HOLD_SECS`] (the expiry sweep armed by
+/// [`arm_print_temp_expiry`] drops the entry once the hold plus
+/// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] has elapsed without a terminal
+/// event; later prints also replace it). Because the dialog may still be open
+/// after the hold, dropping the entry does not delete the file: the backstop
+/// sweep armed by [`arm_print_temp_expiry`] deletes it only after
+/// [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`], and a sweep never deletes a path that
+/// is still registered to a live registration.
 static PRINT_TEMP_PATHS: OnceLock<Mutex<HashMap<String, PrintTempRegistration>>> = OnceLock::new();
 
 fn print_temp_paths() -> &'static Mutex<HashMap<String, PrintTempRegistration>> {
@@ -775,8 +821,9 @@ fn print_temp_paths() -> &'static Mutex<HashMap<String, PrintTempRegistration>> 
 /// Returns `false` without touching the existing registration when
 /// `webview_id` already has a live in-flight print; the caller must clean up
 /// `path` itself in that case. A stale registration is replaced and its old
-/// temp file is handed to the failure sweep. The caller arms the expiry sweep
-/// with [`arm_print_temp_expiry`] once `handle.print` returns `Ok`.
+/// temp file is handed to the backstop sweep (its dialog may still be open).
+/// The caller arms the expiry and backstop sweeps with
+/// [`arm_print_temp_expiry`] once `handle.print` returns `Ok`.
 fn register_print_temp(webview_id: &str, path: &str) -> bool {
   let mut map = print_temp_paths()
     .lock()
@@ -801,23 +848,27 @@ fn register_print_temp(webview_id: &str, path: &str) -> bool {
   if let Some(stale) = stale_path {
     if stale != path {
       log::debug!(
-        "[wry] replacing stale print registration for webview '{}'; scheduling cleanup: {}",
+        "[wry] replacing stale print registration for webview '{}'; scheduling backstop cleanup: {}",
         webview_id,
         stale
       );
-      schedule_print_temp_cleanup(&stale);
+      schedule_print_temp_backstop_cleanup(&stale);
     }
   }
   true
 }
 
-/// Arm the expiry sweep for `webview_id`'s successful `handle.print` call.
-/// Refreshes the registration deadline from this point — the ability started
-/// its own `PrintTask` hold timer while `handle.print` was in flight — and
-/// spawns [`expire_print_temp`] for the hold plus
-/// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`]. Does nothing when the registration
-/// is already gone (a terminal print-state event arrived first, which already
-/// removed the temp file) or now belongs to a different path.
+/// Arm the expiry and backstop sweeps for `webview_id`'s successful
+/// `handle.print` call. Refreshes the registration deadline from this point —
+/// the ability started its own `PrintTask` hold timer while `handle.print`
+/// was in flight — spawns [`expire_print_temp`] for the hold plus
+/// [`PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS`] (drops the registry entry so a
+/// later print is not blocked, without touching the file), and spawns
+/// [`backstop_print_temp`] for [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`] (deletes
+/// the file if no terminal print-state event arrived and the dialog may have
+/// been left open). Does nothing when the registration is already gone (a
+/// terminal print-state event arrived first, which already removed the temp
+/// file) or now belongs to a different path.
 fn arm_print_temp_expiry(webview_id: &str, path: &str) {
   let mut map = print_temp_paths()
     .lock()
@@ -833,17 +884,27 @@ fn arm_print_temp_expiry(webview_id: &str, path: &str) {
   drop(map);
   let webview_id = webview_id.to_string();
   let path = path.to_string();
+  {
+    let webview_id = webview_id.clone();
+    let path = path.clone();
+    spawn_print_temp_sweep(
+      PRINT_TEMP_REGISTRATION_HOLD_SECS + PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS,
+      "wry-print-temp-expiry",
+      Box::new(move || expire_print_temp(&webview_id, &path)),
+    );
+  }
   spawn_print_temp_sweep(
-    PRINT_TEMP_REGISTRATION_HOLD_SECS + PRINT_TEMP_EXPIRY_SWEEP_GRACE_SECS,
-    "wry-print-temp-expiry",
-    Box::new(move || expire_print_temp(&webview_id, &path)),
+    PRINT_TEMP_DIALOG_BACKSTOP_SECS,
+    "wry-print-temp-backstop",
+    Box::new(move || backstop_print_temp(&webview_id, &path)),
   );
 }
 
 /// Expiry sweep for a registration that received no terminal print-state
 /// event: drop the registry entry if it still belongs to `path` and is past
-/// its hold, then sweep the file (which skips the path if a newer print
-/// registered the same one in the meantime).
+/// its hold. The temp file itself is kept — the ability's hold does not close
+/// the print dialog — and is left to [`backstop_print_temp`] or to a later
+/// terminal print-state event.
 fn expire_print_temp(webview_id: &str, path: &str) {
   let mut map = print_temp_paths()
     .lock()
@@ -852,6 +913,25 @@ fn expire_print_temp(webview_id: &str, path: &str) {
     registration.path == path
       && !print_temp_registration_is_live(registration.expires_at, std::time::Instant::now())
   }) {
+    map.remove(webview_id);
+  }
+}
+
+/// Backstop sweep for a temp file that may still be open in the system print
+/// dialog: no terminal print-state event arrived before the long backstop,
+/// the webview was disposed while the print was registered, `handle.print`
+/// failed after possibly opening the dialog late, or a stale registration was
+/// replaced by a newer print. Drops the registry entry if it still belongs to
+/// `path`, then runs the guarded sweep (which skips the path if a newer print
+/// registered it in the meantime).
+fn backstop_print_temp(webview_id: &str, path: &str) {
+  let mut map = print_temp_paths()
+    .lock()
+    .unwrap_or_else(|poisoned| poisoned.into_inner());
+  if map
+    .get(webview_id)
+    .is_some_and(|registration| registration.path == path)
+  {
     map.remove(webview_id);
   }
   drop(map);
@@ -882,7 +962,9 @@ fn take_print_temp_for_webview(webview_id: &str) -> Option<String> {
 
 /// Delete the temp PDF registered for `webview_id`, if any. Called by the
 /// per-controller print-state callback when the OS print job reaches a
-/// terminal state (`succeed`/`fail`/`cancel`; `block` is not terminal).
+/// terminal state (`succeed`/`fail`/`cancel`; `block` is not terminal). Goes
+/// through [`sweep_print_temp_file`] so a path that another webview still has
+/// registered to a live print is not deleted.
 fn cleanup_print_temp_for_webview(webview_id: &str, state: &str) {
   if let Some(path) = take_print_temp_for_webview(webview_id) {
     log::debug!(
@@ -891,7 +973,7 @@ fn cleanup_print_temp_for_webview(webview_id: &str, state: &str) {
       state,
       path
     );
-    remove_print_temp_file(&path);
+    sweep_print_temp_file(&path);
   }
 }
 
@@ -939,12 +1021,12 @@ fn spawn_print_temp_sweep(
   }
 }
 
-/// Delete `path` unless it is still registered to an in-flight print. A
-/// delayed sweep must never remove a file a live print dialog or spooler is
-/// still reading; the registration is removed by the terminal print-state
-/// callback, by [`unregister_print_temp`] when `handle.print` fails, by
-/// webview disposal, or by [`expire_print_temp`] after the hold has elapsed,
-/// before a sweep can win the race.
+/// Delete `path` unless it is still registered to a live in-flight print. A
+/// sweep must never remove a file a live print dialog or spooler is still
+/// reading. The terminal print-state callback takes the registration and
+/// sweeps; the time-based sweeps either target files that never reached a
+/// print dialog ([`schedule_print_temp_cleanup`]) or wait for the long
+/// backstop ([`schedule_print_temp_backstop_cleanup`]).
 fn sweep_print_temp_file(path: &str) {
   if print_temp_is_active(path) {
     log::debug!(
@@ -956,18 +1038,16 @@ fn sweep_print_temp_file(path: &str) {
   remove_print_temp_file(path);
 }
 
-/// Failure-path sweep: the `create-pdf` or `print` call failed, so no print
-/// dialog / print job exists and no print-state terminal event will arrive.
-/// The delayed delete waits for a late ArkTS `create-pdf` commit (see
-/// [`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically slow ArkTS write that
-/// settles after the sweep can still recreate the file and leak it; that
-/// residual window is accepted. Runs on every failed `PendingOp::Print`
-/// outcome:
-/// - FAILED `create-pdf` (including the bridge's 60s timeout): the ArkTS op
-///   is not cancelled by the timeout and still writes the file afterwards,
-///   so without the sweep it stays in the sandbox forever.
-/// - FAILED `print` (review W29-13): the call can fail before the ArkTS
-///   `printPdf` body runs, so nothing else ever touches the file.
+/// Failure-path sweep: the `create-pdf` call failed (including the bridge's
+/// 60s timeout; the ArkTS op is not cancelled by the timeout and still writes
+/// the file afterwards, so without the sweep it stays in the sandbox
+/// forever), or a print was skipped because the webview already had a live
+/// registration (its temp PDF was created but never passed to `print`). No
+/// print dialog was opened for this file and no print-state terminal event
+/// will arrive. The delayed delete waits for a late ArkTS `create-pdf` commit
+/// (see [`PRINT_TEMP_CLEANUP_DELAY_SECS`]). A pathologically slow ArkTS write
+/// that settles after the sweep can still recreate the file and leak it; that
+/// residual window is accepted.
 fn schedule_print_temp_cleanup(path: &str) {
   let path = path.to_string();
   spawn_print_temp_sweep(
@@ -977,18 +1057,35 @@ fn schedule_print_temp_cleanup(path: &str) {
   );
 }
 
-/// Disposal sweep: the webview was disposed while a print temp path was still
-/// registered, so its print-state callback is retired and no terminal event
-/// will fire. Drop the registration and schedule the failure sweep, which
-/// still skips the file if a newer print claimed the same path.
+/// Backstop sweep for a temp file that may still be open in the system print
+/// dialog: a `handle.print` call that failed (possibly by timing out before a
+/// late ArkTS `printPdf` opened the dialog), a webview disposed while its
+/// print registration was still present (its print-state callback is retired,
+/// but the dialog may still be open), or a stale registration replaced by a
+/// newer print. The delete waits [`PRINT_TEMP_DIALOG_BACKSTOP_SECS`] and then
+/// runs the guarded sweep.
+fn schedule_print_temp_backstop_cleanup(path: &str) {
+  let path = path.to_string();
+  spawn_print_temp_sweep(
+    PRINT_TEMP_DIALOG_BACKSTOP_SECS,
+    "wry-print-temp-backstop",
+    Box::new(move || sweep_print_temp_file(&path)),
+  );
+}
+
+/// Disposal backstop: the webview was disposed while a print temp path was
+/// still registered, so its print-state callback is retired and no terminal
+/// event will fire, while the system print dialog may still be open. Drop the
+/// registration and schedule the backstop sweep, which still skips the file
+/// if a newer print claimed the same path.
 fn schedule_print_temp_dispose_cleanup(webview_id: &str) {
   if let Some(path) = take_print_temp_for_webview(webview_id) {
     log::debug!(
-      "[wry] webview '{}' disposed with a print temp file still registered; scheduling cleanup: {}",
+      "[wry] webview '{}' disposed with a print temp file still registered; scheduling backstop cleanup: {}",
       webview_id,
       path
     );
-    schedule_print_temp_cleanup(&path);
+    schedule_print_temp_backstop_cleanup(&path);
   }
 }
 
@@ -1167,9 +1264,8 @@ impl PendingOp {
               "[wry] pending print skipped: webview '{}' already has an in-flight print",
               webview_id
             );
-            // Skip the sweep when the new path collides with the live one
-            // (same-millisecond temp names): that file belongs to the
-            // in-flight print, not to this unused temp.
+            // The new temp path is unique per print, but keep the active-path
+            // guard: never sweep a path that another print still owns.
             if !print_temp_is_active(&path) {
               schedule_print_temp_cleanup(&path);
             }
@@ -1178,20 +1274,22 @@ impl PendingOp {
             // Review W29-13: the print call can fail BEFORE the ArkTS
             // `printPdf` body runs — an inactive bridge context, a disposed
             // surface, or a transport failure. No dialog opens, so drop the
-            // registration and fall back to the delayed failure sweep.
+            // registration. A bridge timeout can also fire before a late
+            // ArkTS `printPdf` opens the dialog, so the file is deleted only
+            // by the long backstop sweep instead of the failure sweep.
             unregister_print_temp(&webview_id, &path);
-            schedule_print_temp_cleanup(&path);
+            schedule_print_temp_backstop_cleanup(&path);
           } else {
             // On success the dialog is open and the print-state callback
             // removes the temp file on a terminal state
             // (`succeed`/`fail`/`cancel`). The ability drops its PrintTask
             // listeners after a fixed 120s hold without emitting an event (and
             // reports success without listeners when PrintTask has no `.on`),
-            // so a print without a terminal event ages out after
-            // `PRINT_TEMP_REGISTRATION_HOLD_SECS`; the expiry sweep armed here
-            // deletes its temp file after the hold plus grace. Disposal still
-            // takes the registration and schedules cleanup, and a later print
-            // replaces a stale one.
+            // but does not close the dialog; such a registration ages out
+            // after `PRINT_TEMP_REGISTRATION_HOLD_SECS` (a later print for the
+            // same webview is no longer blocked), and the temp file is only
+            // deleted by the long backstop sweep armed here. Disposal still
+            // takes the registration and schedules the backstop cleanup.
             arm_print_temp_expiry(&webview_id, &path);
           }
         }
@@ -2573,13 +2671,7 @@ impl InnerWebView {
         "Page not fully loaded. Call print after onPageEnd.".into(),
       ));
     }
-    let temp_path = std::env::temp_dir().join(format!(
-      "wry_print_{}.pdf",
-      std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-    ));
+    let temp_path = print_temp_path(&self.id);
     let path_str = temp_path.to_string_lossy().to_string();
     self.dispatch_or_queue(PendingOp::Print(path_str))?;
     Ok(())
@@ -5836,7 +5928,7 @@ mod tests {
   }
 
   #[test]
-  fn ut_print_temp_expiry_sweep_removes_file_without_terminal_event() {
+  fn ut_print_temp_expiry_keeps_file_until_backstop() {
     let webview_id = format!("ut-print-expiry-{}", std::process::id());
     let path = std::env::temp_dir()
       .join(format!("wry_print_ut_expiry_{}.pdf", std::process::id()))
@@ -5860,10 +5952,76 @@ mod tests {
         registration.expires_at = std::time::Instant::now();
       }
     }
+    // Past the ability's hold the expiry sweep drops the registration (a
+    // later print is no longer blocked) but keeps the file: the ability only
+    // drops its listeners and does not close a still-open print dialog.
     expire_print_temp(&webview_id, &path);
+    assert_eq!(take_print_temp_for_webview(&webview_id), None);
+    assert!(std::path::Path::new(&path).exists());
+    assert!(register_print_temp(&webview_id, &path));
+    // The long backstop sweep drops the registration and deletes the file.
+    backstop_print_temp(&webview_id, &path);
     assert!(!std::path::Path::new(&path).exists());
     assert!(!print_temp_is_active(&path));
     assert_eq!(take_print_temp_for_webview(&webview_id), None);
+  }
+
+  #[test]
+  fn ut_print_temp_cleanup_respects_other_webview_registration() {
+    let suffix = std::process::id();
+    let path = std::env::temp_dir()
+      .join(format!("wry_print_ut_shared_{}.pdf", suffix))
+      .to_string_lossy()
+      .to_string();
+    let first = format!("ut-print-shared-a-{}", suffix);
+    let second = format!("ut-print-shared-b-{}", suffix);
+
+    std::fs::write(&path, b"%PDF-1.4").unwrap();
+    assert!(register_print_temp(&first, &path));
+    assert!(register_print_temp(&second, &path));
+
+    // The first webview's terminal event must not delete a path the second
+    // webview still has registered to a live print.
+    cleanup_print_temp_for_webview(&first, "succeed");
+    assert_eq!(take_print_temp_for_webview(&first), None);
+    assert!(print_temp_is_active(&path));
+    assert!(std::path::Path::new(&path).exists());
+
+    // Once the last live registration is gone the terminal cleanup deletes it.
+    assert!(register_print_temp(&first, &path));
+    cleanup_print_temp_for_webview(&second, "cancel");
+    assert!(std::path::Path::new(&path).exists());
+    cleanup_print_temp_for_webview(&first, "succeed");
+    assert!(!print_temp_is_active(&path));
+    assert!(!std::path::Path::new(&path).exists());
+  }
+
+  #[test]
+  fn ut_print_temp_path_unique_per_print() {
+    let first = print_temp_path("ut-webview");
+    let second = print_temp_path("ut-webview");
+    assert_ne!(first, second);
+    let name = first
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or_default();
+    assert!(name.starts_with("wry_print_"), "unexpected temp name: {}", name);
+    assert!(name.contains("ut-webview"), "webview id missing from temp name: {}", name);
+
+    let sanitized = print_temp_path("label/with:chars");
+    let sanitized_name = sanitized
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or_default();
+    assert!(
+      sanitized_name.contains("label_with_chars"),
+      "unsafe characters not sanitized: {}",
+      sanitized_name
+    );
+    assert!(
+      sanitized.file_name().is_some(),
+      "temp path must keep the file name"
+    );
   }
 
   #[test]
